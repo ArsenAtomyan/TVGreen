@@ -28,6 +28,8 @@ const Settings = {
   /** @type {Object<string,{key:string,label:string}>} */
   hotkeys:       {},
   bufferMode:    'auto',
+  /** Buffer target in seconds when bufferMode === 'custom'. */
+  customBufferSeconds: 30,
   m3uUrls:       ['', ''],
   /** @type {Array<{id,name,url,group,logo}>} */
   customChannels: [],
@@ -47,6 +49,7 @@ const Settings = {
         };
       }
       this.bufferMode     = data.bufferMode     || 'auto';
+      this.customBufferSeconds = Number(data.customBufferSeconds) > 0 ? Number(data.customBufferSeconds) : 30;
       this.customChannels = data.customChannels || [];
       // Migrate old single m3uUrl → m3uUrls[0]
       if (Array.isArray(data.m3uUrls)) {
@@ -64,6 +67,7 @@ const Settings = {
     localStorage.setItem(STORAGE_KEY, JSON.stringify({
       hotkeys:        this.hotkeys,
       bufferMode:     this.bufferMode,
+      customBufferSeconds: this.customBufferSeconds,
       m3uUrls:        this.m3uUrls,
       customChannels: this.customChannels,
     }));

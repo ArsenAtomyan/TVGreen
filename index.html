@@ -241,8 +241,14 @@
               <option value="low">Low latency (fast connection, &gt;10 Mbps)</option>
               <option value="medium">Medium (balanced, 2–10 Mbps)</option>
               <option value="high">High pre-buffer (slow connection, &lt;2 Mbps)</option>
+              <option value="custom">Custom — set exact seconds</option>
             </select>
             <p class="hint">Auto mode measures your real download speed on every segment and adjusts the buffer target automatically. It builds a larger cushion when your connection is slow to prevent freezing.</p>
+          </div>
+          <div class="form-group hidden" id="buffer-custom-group">
+            <label>Custom Buffer Length (seconds)</label>
+            <input type="number" id="buffer-custom-seconds" min="1" step="1" placeholder="e.g. 10" autocomplete="off" />
+            <p class="hint">Sets exactly how many seconds of video to pre-buffer before/during playback. Higher values mean more delay before a channel starts but far fewer freezes on unstable connections. Takes effect the next time you switch channels.</p>
           </div>
           <div class="buffer-stats-grid" id="buffer-stats">
             <div class="bstat">

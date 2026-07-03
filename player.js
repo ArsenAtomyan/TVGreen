@@ -107,6 +107,7 @@ const App = {
     this.setupKeyboard();
     this.setupOSD();
     this.setupAudioTrackBtn();
+    this.setupSidebarAutoHide();
 
     if (Settings.hasAnyUrl()) {
       this.loadAllPlaylists();
@@ -181,6 +182,8 @@ const App = {
       hotkeyList:    $('hotkey-list'),
       resetHotkeys:  $('reset-hotkeys-btn'),
       bufferMode:    $('buffer-mode'),
+      bufferCustomGroup:   $('buffer-custom-group'),
+      bufferCustomSeconds: $('buffer-custom-seconds'),
       statSpeed:     $('stat-speed'),
       statBuffer:    $('stat-buffer'),
       statQuality:   $('stat-quality'),
@@ -626,6 +629,14 @@ const App = {
         abrDefaultEstimate   = 500_000;    // assume very slow
         abrUpFactor          = 0.4;        // upgrade quality slowly
         break;
+      case 'custom': {
+        const secs           = Math.max(1, Settings.customBufferSeconds || 30);
+        maxBufferLength      = secs;
+        maxMaxBufferLength   = Math.max(secs * 2, secs + 60);
+        abrDefaultEstimate   = 3_000_000;
+        abrUpFactor          = 0.6;
+        break;
+      }
       default: // 'auto'
         maxBufferLength      = netBuf;
         maxMaxBufferLength   = 300;
@@ -1101,6 +1112,7 @@ const App = {
 
   _handleArrowNav(key) {
     const sidebarOpen = this._sidebarVisible();
+    if (sidebarOpen) this._resetSidebarIdleTimer?.();
 
     // If no zone active, enter zone based on key direction
     if (!this._navZone) {
@@ -1497,6 +1509,44 @@ const App = {
   },
 
   // ============================================================
+  //  Sidebar (Channel List) Auto-Hide
+  //  Collapses the sidebar after SIDEBAR_IDLE_MS of no interaction
+  //  with it (scrolling, searching, clicking, keyboard nav). Any
+  //  activity inside the sidebar resets the clock; the clock only
+  //  runs while the sidebar is actually visible.
+  // ============================================================
+  _sidebarIdleTimer: null,
+  SIDEBAR_IDLE_MS: 10000,
+
+  setupSidebarAutoHide() {
+    const resetTimer = () => {
+      if (this._sidebarIdleTimer) clearTimeout(this._sidebarIdleTimer);
+      if (!this._sidebarVisible()) return;
+      this._sidebarIdleTimer = setTimeout(() => {
+        this.el.app.classList.add('sidebar-hidden');
+      }, this.SIDEBAR_IDLE_MS);
+    };
+    this._resetSidebarIdleTimer = resetTimer;
+
+    // Any interaction inside the sidebar counts as activity
+    ['mousemove', 'click', 'touchstart'].forEach(evt => {
+      this.el.sidebar.addEventListener(evt, resetTimer, { passive: true });
+    });
+    // scroll events don't bubble — attach directly to the scrollable panes
+    this.el.channelList.addEventListener('scroll', resetTimer, { passive: true });
+    this.el.groupTabs.addEventListener('scroll', resetTimer, { passive: true });
+    this.el.channelSearch.addEventListener('input', resetTimer);
+
+    // Restart/clear the clock whenever the sidebar is shown/hidden
+    // (covers the menu button, the "c" hotkey, and fullscreen enter/exit)
+    const observer = new MutationObserver(resetTimer);
+    observer.observe(this.el.app, { attributes: true, attributeFilter: ['class'] });
+
+    // Kick off the timer for the initial state
+    resetTimer();
+  },
+
+  // ============================================================
   //  Settings Modal
   // ============================================================
   setupSettingsModal() {
@@ -1536,6 +1586,14 @@ const App = {
 
     this.el.bufferMode.addEventListener('change', () => {
       Settings.bufferMode = this.el.bufferMode.value;
+      this.el.bufferCustomGroup.classList.toggle('hidden', Settings.bufferMode !== 'custom');
+      Settings.save();
+    });
+
+    this.el.bufferCustomSeconds.addEventListener('change', () => {
+      const secs = parseInt(this.el.bufferCustomSeconds.value, 10);
+      Settings.customBufferSeconds = (Number.isFinite(secs) && secs > 0) ? secs : 30;
+      this.el.bufferCustomSeconds.value = Settings.customBufferSeconds;
       Settings.save();
     });
 
@@ -1774,6 +1832,8 @@ const App = {
     this.el.settingsUrl.value  = Settings.m3uUrls[0] || '';
     this.el.settingsUrl2.value = Settings.m3uUrls[1] || '';
     this.el.bufferMode.value   = Settings.bufferMode;
+    this.el.bufferCustomSeconds.value = Settings.customBufferSeconds;
+    this.el.bufferCustomGroup.classList.toggle('hidden', Settings.bufferMode !== 'custom');
     this.renderHotkeyList();
     this.renderCustomChannelsList();
     this.el.cchError.classList.add('hidden');
