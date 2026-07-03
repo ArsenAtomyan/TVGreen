@@ -108,6 +108,10 @@ const App = {
     this.setupOSD();
     this.setupAudioTrackBtn();
     this.setupSidebarAutoHide();
+    this.setupWakeLock();
+    this.setupAudioWatchdog();
+    this.setupStallWatchdog();
+    this.setupPreventiveRefresh();
 
     if (Settings.hasAnyUrl()) {
       this.loadAllPlaylists();
@@ -402,8 +406,13 @@ const App = {
     this._setupGroupArrows();
     this.renderChannelItems();
 
-    // Search
-    this.el.channelSearch.addEventListener('input', () => this.renderChannelItems());
+    // Search — bind once; renderChannelList can be called many times over
+    // a long session (custom channel edits, playlist reloads) and repeated
+    // addEventListener calls here would otherwise pile up duplicate handlers.
+    if (!this._searchListenerBound) {
+      this._searchListenerBound = true;
+      this.el.channelSearch.addEventListener('input', () => this.renderChannelItems());
+    }
   },
 
   _setupGroupArrows() {
@@ -418,21 +427,27 @@ const App = {
       btnR.classList.toggle('hidden', atEnd || tabs.scrollWidth <= tabs.clientWidth);
     };
 
-    // Scroll by ~3 tabs worth on each click
-    btnL.addEventListener('click', () => { tabs.scrollLeft -= 140; });
-    btnR.addEventListener('click', () => { tabs.scrollLeft += 140; });
+    // Bind the persistent controls only once — same reasoning as above,
+    // this function can be re-run many times over a long-lived session.
+    if (!this._groupArrowsBound) {
+      this._groupArrowsBound = true;
 
-    tabs.addEventListener('scroll', updateArrows, { passive: true });
+      // Scroll by ~3 tabs worth on each click
+      btnL.addEventListener('click', () => { tabs.scrollLeft -= 140; });
+      btnR.addEventListener('click', () => { tabs.scrollLeft += 140; });
 
-    // Also support mouse-wheel horizontal scroll on the tab row
-    tabs.addEventListener('wheel', e => {
-      if (Math.abs(e.deltaX) < Math.abs(e.deltaY)) {
-        e.preventDefault();
-        tabs.scrollLeft += e.deltaY;
-      }
-    }, { passive: false });
+      tabs.addEventListener('scroll', () => updateArrows(), { passive: true });
 
-    // Run once after render so arrows reflect initial state
+      // Also support mouse-wheel horizontal scroll on the tab row
+      tabs.addEventListener('wheel', e => {
+        if (Math.abs(e.deltaX) < Math.abs(e.deltaY)) {
+          e.preventDefault();
+          tabs.scrollLeft += e.deltaY;
+        }
+      }, { passive: false });
+    }
+
+    // Run once after render so arrows reflect current state
     requestAnimationFrame(updateArrows);
   },
 
@@ -483,6 +498,11 @@ const App = {
     if (index < 0 || index >= this.channels.length) return;
     this.currentIndex = index;
     this.isStopped    = false;
+
+    // Fresh stream — reset watchdog counters so they don't misfire
+    // during the brief startup window of the new channel.
+    this._audioSilenceMs = 0;
+    this._bufferingSince = null;
 
     const ch = this.channels[index];
     this._updateNowPlaying(ch);
@@ -928,7 +948,12 @@ const App = {
 
   showBuffering(show, msg = 'Buffering…') {
     this.el.buffering.classList.toggle('hidden', !show);
-    if (show) this.el.bufferLabel.textContent = msg;
+    if (show) {
+      this.el.bufferLabel.textContent = msg;
+      if (!this._bufferingSince) this._bufferingSince = Date.now();
+    } else {
+      this._bufferingSince = null;
+    }
   },
 
   // ============================================================
@@ -1544,6 +1569,151 @@ const App = {
 
     // Kick off the timer for the initial state
     resetTimer();
+  },
+
+  // ============================================================
+  //  24/7 Reliability — Screen Wake Lock
+  //  Stops the OS/browser from dimming the screen or throttling
+  //  the tab during long unattended sessions, which is a common
+  //  cause of stutter/audio glitches after many hours.
+  // ============================================================
+  _wakeLock: null,
+
+  async _requestWakeLock() {
+    if (!('wakeLock' in navigator)) return;
+    try {
+      this._wakeLock = await navigator.wakeLock.request('screen');
+      this._wakeLock.addEventListener('release', () => { this._wakeLock = null; });
+    } catch (_) {
+      // Best-effort only — not fatal if unsupported or denied.
+    }
+  },
+
+  setupWakeLock() {
+    this._requestWakeLock();
+    // Wake locks are auto-released when a tab is hidden; re-acquire on return.
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible') this._requestWakeLock();
+    });
+  },
+
+  // ============================================================
+  //  24/7 Reliability — Audio Silence Watchdog
+  //  Long-running MSE/HLS.js sessions can occasionally end up in a
+  //  state where video keeps playing but the audio pipeline has
+  //  silently died. A Web Audio analyser tap monitors real audio
+  //  output level and triggers a silent stream reload if genuine
+  //  silence persists while sound is expected.
+  // ============================================================
+  _audioCtx:           null,
+  _audioAnalyser:      null,
+  _audioSilenceMs:      0,
+  _lastRecoveryAt:      0,
+
+  /** Must be called from within a user-gesture handler (autoplay policy). */
+  _ensureAudioWatchdog() {
+    if (this._audioCtx) {
+      if (this._audioCtx.state === 'suspended') this._audioCtx.resume().catch(() => {});
+      return;
+    }
+    try {
+      const Ctx = window.AudioContext || window.webkitAudioContext;
+      if (!Ctx) return;
+      this._audioCtx = new Ctx();
+      // NOTE: this can only be called once per <video> element for its
+      // whole lifetime — safe here since App never recreates el.video.
+      const source   = this._audioCtx.createMediaElementSource(this.el.video);
+      const analyser = this._audioCtx.createAnalyser();
+      analyser.fftSize = 512;
+      source.connect(analyser);
+      analyser.connect(this._audioCtx.destination); // keep audio audible
+      this._audioAnalyser = analyser;
+
+      setInterval(() => this._checkAudioLevel(), 2000);
+    } catch (_) {
+      // Some browsers restrict AudioContext/MediaElementSource in ways we
+      // can't fully predict — fail silently, the rest of the app is unaffected.
+    }
+  },
+
+  setupAudioWatchdog() {
+    const start = () => this._ensureAudioWatchdog();
+    document.addEventListener('click',      start, { once: true });
+    document.addEventListener('keydown',    start, { once: true });
+    document.addEventListener('touchstart', start, { once: true, passive: true });
+  },
+
+  _checkAudioLevel() {
+    if (!this._audioAnalyser) return;
+    const v = this.el.video;
+
+    // Only meaningful while sound is actually expected
+    const expectingSound = !v.paused && !v.muted && v.volume > 0 && !this.isStopped;
+    if (!expectingSound) { this._audioSilenceMs = 0; return; }
+
+    const data = new Uint8Array(this._audioAnalyser.frequencyBinCount);
+    this._audioAnalyser.getByteTimeDomainData(data);
+    // Waveform samples center on 128 when there's no signal at all
+    let peak = 0;
+    for (let i = 0; i < data.length; i++) {
+      const dev = Math.abs(data[i] - 128);
+      if (dev > peak) peak = dev;
+    }
+
+    this._audioSilenceMs = (peak < 2) ? this._audioSilenceMs + 2000 : 0;
+
+    const now = Date.now();
+    if (this._audioSilenceMs >= 45000 && now - this._lastRecoveryAt > 60000) {
+      this._audioSilenceMs = 0;
+      this._lastRecoveryAt = now;
+      console.warn('[Watchdog] Silent audio for 45s during expected playback — reloading channel');
+      this.showToast('🔇 Audio issue detected — reloading channel…');
+      this.playChannel(this.currentIndex);
+    }
+  },
+
+  // ============================================================
+  //  24/7 Reliability — Stall Watchdog
+  //  Extra safety net alongside HLS.js's own error recovery: if
+  //  the buffering spinner stays up continuously for too long with
+  //  no fatal error ever firing, force a full stream reload.
+  // ============================================================
+  setupStallWatchdog() {
+    setInterval(() => {
+      if (!this._bufferingSince || this.isStopped) return;
+      const stuckMs = Date.now() - this._bufferingSince;
+      const now = Date.now();
+      if (stuckMs > 30000 && now - this._lastRecoveryAt > 60000) {
+        this._lastRecoveryAt = now;
+        this._bufferingSince = null;
+        console.warn('[Watchdog] Stuck buffering for 30s — reloading channel');
+        this.playChannel(this.currentIndex);
+      }
+    }, 5000);
+  },
+
+  // ============================================================
+  //  24/7 Reliability — Scheduled Preventive Refresh
+  //  Very long continuous playback sessions can accumulate subtle
+  //  MSE buffer / decoder drift over many hours (a known class of
+  //  browser bugs, not specific to this app). Silently reloading
+  //  the current channel on a fixed interval resets all internal
+  //  decoder/buffer state before that drift becomes audible.
+  // ============================================================
+  PREVENTIVE_REFRESH_MS: 6 * 60 * 60 * 1000, // every 6 hours
+
+  setupPreventiveRefresh() {
+    const schedule = () => {
+      if (this._preventiveRefreshTimer) clearTimeout(this._preventiveRefreshTimer);
+      this._preventiveRefreshTimer = setTimeout(() => {
+        if (this.currentIndex >= 0 && !this.isStopped) {
+          console.info('[Maintenance] Preventive stream refresh');
+          this.playChannel(this.currentIndex);
+        }
+        schedule();
+      }, this.PREVENTIVE_REFRESH_MS);
+    };
+    schedule();
   },
 
   // ============================================================
