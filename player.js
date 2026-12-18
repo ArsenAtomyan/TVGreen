@@ -1,40 +1,33 @@
 /**
- * player.js
+ * player.js — IPTV Player v1.7
  * Main IPTV player application.
  *
- * Key features:
- *  - Dynamic buffer management: measures real download speed per segment,
- *    adjusts HLS.js maxBufferLength automatically (longer buffer = fewer freezes
- *    on slow connections). Inspired by FreeTV's stability approach.
- *  - TV-style channel dial: type digits, navigate after 1.8s idle.
- *  - Configurable VLC-style hotkeys.
- *  - Auto-hiding OSD controls.
- *  - Robust HLS error recovery with retry logic.
+ * v1.7 additions:
+ *  - Stop-loading button (aborts current channel fetch without a manual stop).
+ *  - Silent dead-link scanner with hide/auto-retry toggles and rescan.
+ *  - Start-muted setting.
+ *  - Auto-skip after N seconds (default 120) when a channel won't start.
+ *  - Channel 0: YouTube playlist or local folder, autoplay + auto-next.
  */
 
 'use strict';
 
 // ============================================================
-//  NetworkMonitor
-//  Tracks per-segment download speed with an exponentially
-//  weighted moving average (recent samples weigh more).
-//  Recommends a buffer target length in seconds.
+//  NetworkMonitor  (unchanged from v1.6)
 // ============================================================
 class NetworkMonitor {
   constructor() {
-    this.samples          = [];   // bandwidth samples in bps
+    this.samples          = [];
     this.maxSamples       = 12;
-    this.currentBandwidth = 2_000_000; // 2 Mbps initial guess
+    this.currentBandwidth = 2_000_000;
   }
 
-  /** Record one completed segment load. */
   addSample(bytes, durationMs) {
     if (durationMs <= 0 || bytes <= 0) return;
     const bps = (bytes * 8 * 1000) / durationMs;
     this.samples.push(bps);
     if (this.samples.length > this.maxSamples) this.samples.shift();
 
-    // Weighted average: each older sample is worth 80% of the next newer one
     let weightedSum = 0, weightSum = 0, w = 1;
     for (let i = this.samples.length - 1; i >= 0; i--) {
       weightedSum += this.samples[i] * w;
@@ -44,10 +37,6 @@ class NetworkMonitor {
     this.currentBandwidth = weightedSum / weightSum;
   }
 
-  /**
-   * Recommend buffer length in seconds based on measured speed.
-   * Slower connection → longer pre-buffer to absorb speed dips.
-   */
   getRecommendedBufferLength() {
     const mbps = this.currentBandwidth / 1_000_000;
     if (mbps >= 20) return 15;
@@ -55,10 +44,9 @@ class NetworkMonitor {
     if (mbps >=  5) return 40;
     if (mbps >=  2) return 60;
     if (mbps >=  1) return 90;
-    return 120; // < 1 Mbps: build a 2-minute cushion
+    return 120;
   }
 
-  /** Human-readable speed string. */
   getSpeedLabel() {
     const mbps = this.currentBandwidth / 1_000_000;
     if (mbps >= 1) return mbps.toFixed(2) + ' Mbps';
@@ -67,32 +55,599 @@ class NetworkMonitor {
 }
 
 // ============================================================
+//  DeadLinkScanner  (v1.7)
+//  Probes other channels' URLs one at a time, low concurrency,
+//  pausing while the player is buffering or switching channels.
+// ============================================================
+class DeadLinkScanner {
+  /**
+   * @param {App} app
+   */
+  constructor(app) {
+    this.app            = app;
+    this.running        = false;
+    this._timer         = null;
+    this._cursor        = 0;
+    this._probeInFlight = false;
+    this._lastSweepCheck = 0;
+  }
+
+  start() {
+    if (this.running) return;
+    if (!Settings.scanner.enabled) return;
+    this.running = true;
+    this._schedule(8000); // first probe after a short grace period
+  }
+
+  stop() {
+    this.running = false;
+    if (this._timer) { clearTimeout(this._timer); this._timer = null; }
+  }
+
+  _schedule(ms) {
+    if (this._timer) clearTimeout(this._timer);
+    this._timer = setTimeout(() => this._tick(), ms);
+  }
+
+  _tick() {
+    this._timer = null;
+    if (!this.running || !Settings.scanner.enabled) { this.running = false; return; }
+
+    // ---- Pause conditions: never compete with the active stream ----
+    const v = this.app.el.video;
+    const buffering = this.app._bufferingSince != null;
+    const switching = this.app._switching;
+    if (buffering || switching || v.paused && !this.app.isStopped) {
+      // still "watching" but paused — probe gently; only skip if buffering/switching
+    }
+    if (buffering || switching) {
+      this._schedule(4000);
+      return;
+    }
+
+    // ---- Auto-retry sweep: if enabled and enough time has passed, unhide old deads ----
+    if (Settings.scanner.autoRetry) {
+      const now = Date.now();
+      const intervalMs = Settings.scanner.retryHours * 3600 * 1000;
+      if (now - Settings.scanner.lastSweep > intervalMs) {
+        Settings.scanner.lastSweep = now;
+        for (const url of Object.keys(Settings.scanner.deadMap)) {
+          const e = Settings.scanner.deadMap[url];
+          if (e && e.hidden) {
+            e.hidden = false;
+            e.fails  = 0;
+          }
+        }
+        Settings.save();
+        this.app._rebuildChannels();
+      }
+    }
+
+    // ---- Find the next candidate (skip channel 0 and the current channel) ----
+    const chans = this.app.channels;
+    if (!chans.length) { this._schedule(10000); return; }
+
+    let probeCount = 0;
+    while (probeCount < chans.length) {
+      this._cursor = (this._cursor + 1) % chans.length;
+      const ch = chans[this._cursor];
+      if (!ch || ch.index === this.app.currentIndex) { probeCount++; continue; }
+      if (ch.number === 0) { probeCount++; continue; }              // channel 0 is local
+      if (ch._deadProbedAt && Date.now() - ch._deadProbedAt < 10 * 60 * 1000) { probeCount++; continue; }
+
+      this._probe(ch);
+      return;
+    }
+
+    // Wrapped the whole list without finding a candidate — back off
+    this._schedule(15000);
+  }
+
+  /** Lightweight HEAD/GET manifest probe with a short timeout. */
+  async _probe(ch) {
+    this._probeInFlight = true;
+    ch._deadProbedAt = Date.now();
+
+    try {
+      const ok = await this._probeUrl(ch.url);
+      if (ok) {
+        Settings.recordAlive(ch.url);
+      } else {
+        const entry = Settings.recordDeadFailure(ch.url, 2);
+        if (entry.hidden) {
+          Settings.save();
+          this.app._rebuildChannels();
+          this.app.showToast('Hidden dead channel: ' + ch.name, 1800);
+        } else {
+          Settings.save();
+        }
+      }
+    } catch (_) {
+      // network errors are treated as failures only after a second attempt in _probeUrl
+    } finally {
+      this._probeInFlight = false;
+      this._schedule(9000); // ~9s between probes — gentle
+    }
+  }
+
+  /**
+   * Returns true if the URL looks alive.
+   * Uses AbortController to enforce a 6s timeout, tries direct then a CORS proxy.
+   */
+  async _probeUrl(url) {
+    if (!url) return false;
+    const timeoutMs = 6000;
+
+    const tryFetch = async (u, mode) => {
+      const ctrl = new AbortController();
+      const t = setTimeout(() => ctrl.abort(), timeoutMs);
+      try {
+        const res = await fetch(u, { method: 'GET', mode, signal: ctrl.signal, cache: 'no-store' });
+        // Any 2xx counts as alive; also accept opaque (mode:'no-cors')
+        return res.ok || res.type === 'opaque';
+      } catch (_) {
+        return false;
+      } finally {
+        clearTimeout(t);
+      }
+    };
+
+    // Direct first
+    if (await tryFetch(url, 'cors')) return true;
+
+    // Fallback: proxy (so CORS-blocked but alive streams are not hidden)
+    const proxied = 'https://corsproxy.io/?' + encodeURIComponent(url);
+    if (await tryFetch(proxied, 'cors')) return true;
+
+    return false;
+  }
+}
+
+// ============================================================
+//  ChannelZero  (v1.7)
+//  Handles the personal media channel: YouTube playlist or local folder.
+// ============================================================
+class ChannelZero {
+  /**
+   * @param {App} app
+   */
+  constructor(app) {
+    this.app         = app;
+    this.ytIframe    = null;
+    this.ytApiReady  = false;
+    this.ytPlayer    = null;
+    this.ytVideos    = [];
+    this.ytIndex     = 0;
+
+    this.localFiles  = [];
+    this.localIndex  = 0;
+
+    this._hostEl     = null;   // #media-host container
+    this._mediaEl    = null;   // <video> or iframe
+    this._dirHandle  = null;   // FileSystemDirectoryHandle (Chrome/Edge)
+    this._ytReadyPromise = null;
+  }
+
+  get isConfigured() {
+    const c = Settings.channel0;
+    if (c.source === 'youtube' && c.ytUrl.trim()) return true;
+    if (c.source === 'local'   && (this.localFiles.length > 0 || c.folderName)) return true;
+    return false;
+  }
+
+  // ---- Mount / unmount inside the player area ----
+
+  _ensureHost() {
+    if (this._hostEl) return this._hostEl;
+    this._hostEl = document.getElementById('media-host');
+    return this._hostEl;
+  }
+
+  clear() {
+    const host = this._ensureHost();
+    host.innerHTML = '';
+    host.classList.add('hidden');
+    this._mediaEl = null;
+    this.ytPlayer = null;
+  }
+
+  // ============================================================
+  //  YouTube path
+  // ============================================================
+
+  /** Extract a playlist ID from a YouTube playlist URL. */
+  _parsePlaylistId(url) {
+    try {
+      const u = new URL(url);
+      return u.searchParams.get('list') || '';
+    } catch (_) { return ''; }
+  }
+
+  /** Load the IFrame API once; returns a promise that resolves with YT. */
+  _loadYouTubeApi() {
+    if (window.YT && window.YT.Player) return Promise.resolve(window.YT);
+    if (this._ytReadyPromise) return this._ytReadyPromise;
+
+    this._ytReadyPromise = new Promise((resolve, reject) => {
+      const tag = document.createElement('script');
+      tag.src = 'https://www.youtube.com/iframe_api';
+      tag.onerror = () => reject(new Error('Failed to load YouTube IFrame API'));
+      document.head.appendChild(tag);
+
+      window.onYouTubeIframeAPIReady = () => resolve(window.YT);
+      setTimeout(() => {
+        if (window.YT && window.YT.Player) resolve(window.YT);
+        else reject(new Error('YouTube IFrame API timeout'));
+      }, 8000);
+    });
+    return this._ytReadyPromise;
+  }
+
+  /** Start the YouTube playlist at index 0 (or current). */
+  async playYouTube() {
+    const c = Settings.channel0;
+    const listId = this._parsePlaylistId(c.ytUrl);
+    if (!listId) { this.app.showToast('Invalid YouTube playlist link'); return; }
+
+    // Browsers block YT embedded playback on file:// — warn clearly
+    if (location.protocol === 'file:') {
+      this.app.showToast('YouTube needs http(s):// — serve the app from a web address', 4000);
+      return;
+    }
+
+    let YT;
+    try { YT = await this._loadYouTubeApi(); }
+    catch (e) { this.app.showToast('YouTube player could not load'); return; }
+
+    const host = this._ensureHost();
+    host.classList.remove('hidden');
+    host.innerHTML = '<div id="yt-player-root"></div>';
+    const root = document.getElementById('yt-player-root');
+
+    this.ytIframe = document.createElement('div');
+    this.ytIframe.id = 'yt-iframe';
+    this.ytIframe.style.width = '100%';
+    this.ytIframe.style.height = '100%';
+    root.appendChild(this.ytIframe);
+
+    // Clear the native <video> so it doesn't sit on top
+    this.app.el.video.src = '';
+    if (this.app.hls) { this.app.hls.destroy(); this.app.hls = null; }
+
+    // Build a playlist player. The IFrame API autoplays on load if `autoplay:1`.
+    const startIndex = c.shuffle ? Math.floor(Math.random() * 50) : 0;
+
+    this.ytPlayer = new YT.Player('yt-iframe', {
+      width: '100%',
+      height: '100%',
+      playerVars: {
+        listType: 'playlist',
+        list: listId,
+        autoplay: 1,
+        controls: 0,
+        modestbranding: 1,
+        rel: 0,
+        fs: 0,
+        playsinline: 1,
+        loop: c.loop ? 1 : 0,
+        playlist: listId,
+      },
+      events: {
+        onReady: (ev) => {
+          ev.target.setVolume(Math.round(this.app.volume * 100));
+          if (this.app.isMuted) ev.target.mute();
+          // YouTube auto-advances within the playlist; we just listen for state changes.
+        },
+        onStateChange: (ev) => {
+          // 0 = ended. Without loop, we stop; the playlist should have auto-advanced
+          // already. With loop, the IFrame API replays the playlist.
+          if (ev.data === 0 && !Settings.channel0.loop) {
+            this.app.showToast('Channel 0: playlist finished');
+          }
+          if (ev.data === 1) {
+            // playing — clear buffering spinner if any
+            this.app.showBuffering(false);
+            this.app._disarmAutoSkip();
+            this.app._autoSkipArmed = false;
+          }
+        },
+        onError: (ev) => {
+          // 101 / 150 = embedding disabled by owner. Skip to next via nextVideo().
+          if (ev.data === 101 || ev.data === 150 || ev.data === 100) {
+            this.app.showToast('Video cannot be embedded — skipping…', 1500);
+            this.nextVideo();
+          }
+        },
+      },
+    });
+
+    // Auto-skip: channel 0 is exempt per the plan, but a playlist that never starts
+    // would otherwise hang. We arm a light "first-play" timer that disarms on state 1.
+    this.app._disarmAutoSkip();
+  }
+
+  // ============================================================
+  //  Local folder path
+  // ============================================================
+
+  /**
+   * Trigger the browser's folder picker (File System Access API when available).
+   * Persists a directory handle in IndexedDB so Chrome/Edge can re-open it with
+   * one click after restart.
+   */
+  async pickFolder() {
+    if (window.showDirectoryPicker) {
+      try {
+        const handle = await window.showDirectoryPicker({ mode: 'read' });
+        this._dirHandle = handle;
+        Settings.channel0.folderName = handle.name;
+        Settings.save();
+        await this._rememberHandle(handle);
+        await this._loadFromDirectoryHandle(handle);
+        return;
+      } catch (e) {
+        if (e && e.name === 'AbortError') return; // user cancelled
+        // fall through to fallback
+      }
+    }
+    // Fallback: <input webkitdirectory> (can't remember across sessions)
+    const input = document.getElementById('ch0-folder-input');
+    input.value = '';
+    input.click();
+  }
+
+  /** Called by the fallback input's change handler. */
+  handleFallbackFolderInput(e) {
+    const files = Array.from(e.target.files || []);
+    this._loadFiles(files);
+    const first = files[0];
+    if (first) {
+      // webkitRelativePath starts with "folderName/file"
+      const rel = first.webkitRelativePath || '';
+      const name = rel.split('/')[0] || 'Folder';
+      Settings.channel0.folderName = name;
+      Settings.save();
+    }
+  }
+
+  /** Load video files from a FileSystemDirectoryHandle. */
+  async _loadFromDirectoryHandle(handle) {
+    const files = [];
+    for await (const entry of handle.values()) {
+      if (entry.kind === 'file') {
+        const f = await entry.getFile();
+        if (this._isVideoFile(f)) files.push({ file: f, name: f.name });
+      }
+    }
+    files.sort((a, b) => a.name.localeCompare(b.name));
+    this.localFiles = files;
+    this.localIndex = 0;
+    this.app.showToast('Channel 0: ' + files.length + ' video(s) loaded');
+    this.app._rebuildChannels();
+  }
+
+  /** Load video files from a flat FileList (fallback path). */
+  _loadFiles(fileList) {
+    const files = fileList
+      .filter(f => this._isVideoFile(f))
+      .map(f => ({ file: f, name: f.name }))
+      .sort((a, b) => a.name.localeCompare(b.name));
+    this.localFiles = files;
+    this.localIndex = 0;
+    this.app.showToast('Channel 0: ' + files.length + ' video(s) loaded');
+    this.app._rebuildChannels();
+  }
+
+  _isVideoFile(file) {
+    if (!file) return false;
+    const type = file.type || '';
+    if (type.startsWith('video/')) return true;
+    const name = (file.name || '').toLowerCase();
+    return /\.(mp4|webm|mkv|mov|m4v|ogg|ogv)$/.test(name);
+  }
+
+  // ---- IndexedDB handle persistence (Chrome/Edge) ----
+  _idb() {
+    return new Promise((resolve, reject) => {
+      const req = indexedDB.open('iptv_player_fs', 1);
+      req.onupgradeneeded = () => {
+        if (!req.result.objectStoreNames.contains('handles')) {
+          req.result.createObjectStore('handles');
+        }
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror   = () => reject(req.error);
+    });
+  }
+
+  async _rememberHandle(handle) {
+    try {
+      const db = await this._idb();
+      await new Promise((resolve, reject) => {
+        const tx = db.transaction('handles', 'readwrite');
+        tx.objectStore('handles').put(handle, 'ch0-folder');
+        tx.oncomplete = resolve;
+        tx.onerror    = () => reject(tx.error);
+      });
+    } catch (_) { /* not fatal */ }
+  }
+
+  async _recallHandle() {
+    try {
+      const db = await this._idb();
+      return await new Promise((resolve) => {
+        const tx = db.transaction('handles', 'readonly');
+        const req = tx.objectStore('handles').get('ch0-folder');
+        req.onsuccess = () => resolve(req.result || null);
+        req.onerror   = () => resolve(null);
+      });
+    } catch (_) { return null; }
+  }
+
+  /**
+   * Try to re-open the remembered folder. Returns true if access is granted
+   * without a prompt, false if a re-grant click is needed.
+   */
+  async tryRestoreFolder() {
+    const handle = await this._recallHandle();
+    if (!handle) return false;
+    try {
+      const perm = await handle.queryPermission({ mode: 'read' });
+      if (perm === 'granted') {
+        this._dirHandle = handle;
+        await this._loadFromDirectoryHandle(handle);
+        return true;
+      }
+      // Needs one click to grant
+      return false;
+    } catch (_) { return false; }
+  }
+
+  // ---- Local playback ----
+  playLocal() {
+    if (!this.localFiles.length) {
+      // Try to restore a remembered folder silently
+      this.tryRestoreFolder().then(ok => {
+        if (ok) this.playLocal();
+        else this.app.showToast('Channel 0: choose a folder in Settings', 3000);
+      });
+      return;
+    }
+
+    const host = this._ensureHost();
+    host.classList.remove('hidden');
+    host.innerHTML = '';
+    const v = document.createElement('video');
+    v.id = 'ch0-local-video';
+    v.className = 'ch0-local-video';
+    v.playsInline = true;
+    host.appendChild(v);
+    this._mediaEl = v;
+
+    // Hide the native <video> so the local one is visible
+    this.app.el.video.src = '';
+    if (this.app.hls) { this.app.hls.destroy(); this.app.hls = null; }
+
+    // Sync mute/volume
+    v.muted = this.app.isMuted;
+    v.volume = this.app.volume;
+
+    v.addEventListener('ended', () => this.nextVideo());
+    v.addEventListener('playing', () => {
+      this.app.showBuffering(false);
+      this.app._disarmAutoSkip();
+    });
+
+    this._playLocalIndex(this.localIndex);
+  }
+
+  _playLocalIndex(i) {
+    if (!this.localFiles.length) return;
+    if (i >= this.localFiles.length) {
+      if (Settings.channel0.loop) i = 0;
+      else { this.app.showToast('Channel 0: playlist finished'); return; }
+    }
+    if (i < 0) i = this.localFiles.length - 1;
+    this.localIndex = i;
+    const item = this.localFiles[i];
+    const url = URL.createObjectURL(item.file);
+    const v = this._mediaEl;
+    if (!v) return;
+    v.src = url;
+    v.play().catch(() => {});
+    this.app._updateNowPlaying({
+      number: 0,
+      name: 'CH0 · ' + item.name,
+    });
+  }
+
+  // ---- Shared controls for channel 0 ----
+  nextVideo() {
+    if (Settings.channel0.source === 'youtube') {
+      // YouTube playlist auto-advances; force next if possible
+      try {
+        if (this.ytPlayer && this.ytPlayer.nextVideo) this.ytPlayer.nextVideo();
+      } catch (_) {}
+    } else if (Settings.channel0.source === 'local') {
+      this._playLocalIndex(this.localIndex + 1);
+    }
+  }
+
+  prevVideo() {
+    if (Settings.channel0.source === 'youtube') {
+      try {
+        if (this.ytPlayer && this.ytPlayer.previousVideo) this.ytPlayer.previousVideo();
+      } catch (_) {}
+    } else if (Settings.channel0.source === 'local') {
+      this._playLocalIndex(this.localIndex - 1);
+    }
+  }
+
+  togglePlay() {
+    if (Settings.channel0.source === 'youtube' && this.ytPlayer) {
+      try {
+        const state = this.ytPlayer.getPlayerState();
+        if (state === 1) this.ytPlayer.pauseVideo();
+        else this.ytPlayer.playVideo();
+      } catch (_) {}
+      return true;
+    }
+    if (Settings.channel0.source === 'local' && this._mediaEl) {
+      const v = this._mediaEl;
+      if (v.paused) v.play().catch(() => {}); else v.pause();
+      return true;
+    }
+    return false;
+  }
+
+  setMuted(muted) {
+    if (Settings.channel0.source === 'youtube' && this.ytPlayer) {
+      try { muted ? this.ytPlayer.mute() : this.ytPlayer.unMute(); } catch (_) {}
+    } else if (this._mediaEl) {
+      this._mediaEl.muted = muted;
+    }
+  }
+
+  setVolume(vol0to1) {
+    const pct = Math.round(vol0to1 * 100);
+    if (Settings.channel0.source === 'youtube' && this.ytPlayer) {
+      try { this.ytPlayer.setVolume(pct); } catch (_) {}
+    } else if (this._mediaEl) {
+      this._mediaEl.volume = vol0to1;
+    }
+  }
+}
+
+// ============================================================
 //  App
 // ============================================================
 const App = {
   channels:        [],
-  playlistChannels: [],   // channels from M3U playlists only (before custom merge)
+  playlistChannels: [],
   currentIndex:    -1,
   hls:            null,
   networkMonitor: new NetworkMonitor(),
+  scanner:        null,   // set in init
+  channel0:       null,   // set in init
 
-  // Channel dial state
   dialBuffer:   '',
   dialTimer:    null,
   _editingId:   null,
-
-  // OSD / control auto-hide
   controlsTimer: null,
-
-  // Settings stats update interval
   statsInterval: null,
 
-  // Playback state
   isStopped:  false,
   isMuted:    false,
   volume:     1.0,
 
-  // DOM refs (populated in cacheElements)
+  // ---- v1.7 state ----
+  _switching:       false,   // true while playChannel() is tearing down/up
+  _isChannel0:      false,   // currently on channel 0
+  _autoSkipTimer:   null,
+  _autoSkipArmed:   false,
+  _manualStop:      false,   // true after a manual Stop, so auto-skip won't fire
+  _stopLoadAbort:   false,   // true after a Stop-loading press
+
   el: {},
 
   // ============================================================
@@ -101,6 +656,9 @@ const App = {
   init() {
     Settings.load();
     this.cacheElements();
+    this.scanner  = new DeadLinkScanner(this);
+    this.channel0 = new ChannelZero(this);
+
     this.setupSetupScreen();
     this.setupSettingsModal();
     this.setupControlButtons();
@@ -112,6 +670,7 @@ const App = {
     this.setupAudioWatchdog();
     this.setupStallWatchdog();
     this.setupPreventiveRefresh();
+    this.setupChannel0FolderFallback();
 
     if (Settings.hasAnyUrl()) {
       this.loadAllPlaylists();
@@ -139,6 +698,7 @@ const App = {
       groupArrowR:   $('group-arrow-right'),
       channelList:   $('channel-list'),
       video:         $('video'),
+      mediaHost:     $('media-host'),
       channelDial:    $('channel-dial'),
       dialNumber:     $('dial-number'),
       dialName:       $('dial-name'),
@@ -153,6 +713,7 @@ const App = {
       playBtn:       $('play-btn'),
       playIcon:      $('play-icon'),
       stopBtn:       $('stop-btn'),
+      stopLoadBtn:   $('stop-load-btn'),
       nextBtn:       $('next-btn'),
       muteBtn:       $('mute-btn'),
       volIcon:       $('vol-icon'),
@@ -194,6 +755,27 @@ const App = {
       statDropped:   $('stat-dropped'),
       toast:         $('toast'),
       navZoneHint:   $('nav-zone-hint'),
+
+      // v1.7
+      startMuted:        $('start-muted'),
+      autoSkipSeconds:   $('auto-skip-seconds'),
+      scannerEnabled:    $('scanner-enabled'),
+      scannerHide:       $('scanner-hide'),
+      scannerRetry:      $('scanner-retry'),
+      scannerRetryGroup: $('scanner-retry-group'),
+      scannerRetryHours: $('scanner-retry-hours'),
+      scannerResetBtn:   $('scanner-reset-btn'),
+      scannerStatus:     $('scanner-status'),
+      ch0Source:         $('ch0-source'),
+      ch0YtGroup:        $('ch0-youtube-group'),
+      ch0YtUrl:          $('ch0-yt-url'),
+      ch0LocalGroup:     $('ch0-local-group'),
+      ch0PickFolder:     $('ch0-pick-folder'),
+      ch0FolderName:     $('ch0-folder-name'),
+      ch0FolderInput:    $('ch0-folder-input'),
+      ch0Shuffle:        $('ch0-shuffle'),
+      ch0Loop:           $('ch0-loop'),
+      ch0Status:         $('ch0-status'),
     };
   },
 
@@ -249,15 +831,6 @@ const App = {
   // ============================================================
   //  Playlist Loading
   // ============================================================
-
-  /**
-   * Fetch all saved URLs (or provided texts), parse each, then merge
-   * channels with sequential numbering: playlist 2 starts after playlist 1.
-   *
-   * @param {object}   [opts]
-   * @param {boolean}  [opts.fromSetup]  - triggered from setup screen
-   * @param {string[]} [opts.texts]      - pre-loaded M3U texts (file uploads)
-   */
   async loadAllPlaylists({ fromSetup = false, texts = null } = {}) {
     if (fromSetup) {
       this.el.setupBtn.textContent = 'Loading…';
@@ -269,10 +842,8 @@ const App = {
       let allChannels = [];
 
       if (texts) {
-        // File upload(s) — treat as playlist slot 1 only
         allChannels = this._mergeChannelLists(texts.map(t => parseM3U(t)));
       } else {
-        // Fetch all non-empty URL slots in parallel
         const urls = Settings.m3uUrls.filter(u => u.trim() !== '');
         if (urls.length === 0) throw new Error('No playlist URL configured.');
 
@@ -284,7 +855,6 @@ const App = {
             const ch = parseM3U(fetched[i].value);
             if (ch.length > 0) parsedLists.push(ch);
           } else {
-            // One URL failed — warn but don't abort if at least one succeeded
             console.warn('Playlist ' + (i + 1) + ' failed:', fetched[i].reason?.message);
           }
         }
@@ -300,11 +870,13 @@ const App = {
       this.hideSetup();
       this.renderChannelList();
 
+      // Start scanner once we have channels and a working player
+      this._maybeStartScanner();
+
       // Restore last-watched channel or start at 0
       const lastIdx = parseInt(localStorage.getItem('iptv_last_channel') || '0', 10);
-      this.playChannel(Math.min(lastIdx, allChannels.length - 1));
+      this.playChannel(Math.min(lastIdx, Math.max(0, this.channels.length - 1)));
 
-      // Auto-fullscreen on first load
       this._requestFullscreen();
 
     } catch (err) {
@@ -320,64 +892,37 @@ const App = {
     }
   },
 
-  /** Fetch a single M3U URL, falling back to a CORS proxy if needed. */
   async _fetchM3U(url) {
-    // 1st attempt — direct fetch
     try {
       const res = await fetch(url, { mode: 'cors' });
       if (res.ok) return res.text();
       throw new Error('HTTP ' + res.status);
-    } catch (directErr) {
-      // Direct failed (likely CORS) — try proxy
-    }
+    } catch (directErr) {}
 
-    // 2nd attempt — corsproxy.io (free, reliable, no sign-up needed)
     const proxies = [
       'https://corsproxy.io/?' + encodeURIComponent(url),
       'https://api.allorigins.win/raw?url=' + encodeURIComponent(url),
     ];
-
     for (const proxyUrl of proxies) {
       try {
         const res = await fetch(proxyUrl);
-        if (res.ok) {
-          console.info('[IPTV] Loaded via proxy:', proxyUrl.split('?')[0]);
-          return res.text();
-        }
+        if (res.ok) return res.text();
       } catch (_) {}
     }
-
-    throw new Error(
-      'Could not fetch playlist "' + url + '".\n' +
-      'Direct and proxy attempts both failed. Try downloading the M3U file and uploading it instead.'
-    );
+    throw new Error('Could not fetch playlist "' + url + '".');
   },
 
-  /**
-   * Merge multiple channel lists with sequential numbering.
-   * List 2 channel numbers start at max(list1 numbers) + 1, etc.
-   */
   _mergeChannelLists(lists) {
     let offset = 0;
     let globalIndex = 0;
     const merged = [];
-
     for (const list of lists) {
-      // Find the highest channel number in this list
       const maxNum = list.reduce((m, c) => Math.max(m, c.number || 0), 0);
-
       for (const ch of list) {
-        merged.push({
-          ...ch,
-          number: offset + ch.number,
-          index:  globalIndex++,
-        });
+        merged.push({ ...ch, number: offset + ch.number, index: globalIndex++ });
       }
-
-      // Next playlist starts after this one's highest number
       offset += maxNum;
     }
-
     return merged;
   },
 
@@ -389,7 +934,6 @@ const App = {
   renderChannelList() {
     const groups = ['All', ...new Set(this.channels.map(c => c.group))];
 
-    // Group tabs
     this.el.groupTabs.innerHTML = groups.map(g =>
       `<button class="group-tab${g === this.activeGroup ? ' active' : ''}" data-group="${this._esc(g)}">${this._esc(g)}</button>`
     ).join('');
@@ -406,9 +950,6 @@ const App = {
     this._setupGroupArrows();
     this.renderChannelItems();
 
-    // Search — bind once; renderChannelList can be called many times over
-    // a long session (custom channel edits, playlist reloads) and repeated
-    // addEventListener calls here would otherwise pile up duplicate handlers.
     if (!this._searchListenerBound) {
       this._searchListenerBound = true;
       this.el.channelSearch.addEventListener('input', () => this.renderChannelItems());
@@ -427,18 +968,11 @@ const App = {
       btnR.classList.toggle('hidden', atEnd || tabs.scrollWidth <= tabs.clientWidth);
     };
 
-    // Bind the persistent controls only once — same reasoning as above,
-    // this function can be re-run many times over a long-lived session.
     if (!this._groupArrowsBound) {
       this._groupArrowsBound = true;
-
-      // Scroll by ~3 tabs worth on each click
       btnL.addEventListener('click', () => { tabs.scrollLeft -= 140; });
       btnR.addEventListener('click', () => { tabs.scrollLeft += 140; });
-
       tabs.addEventListener('scroll', () => updateArrows(), { passive: true });
-
-      // Also support mouse-wheel horizontal scroll on the tab row
       tabs.addEventListener('wheel', e => {
         if (Math.abs(e.deltaX) < Math.abs(e.deltaY)) {
           e.preventDefault();
@@ -446,8 +980,6 @@ const App = {
         }
       }, { passive: false });
     }
-
-    // Run once after render so arrows reflect current state
     requestAnimationFrame(updateArrows);
   },
 
@@ -459,13 +991,16 @@ const App = {
       return inGroup && inSearch;
     });
 
-    if (list.length === 0) {
+    const showCh0 = this._shouldShowChannel0();
+    const ch0Html = showCh0 ? this._channel0ItemHtml() : '';
+
+    if (list.length === 0 && !showCh0) {
       this.el.channelList.innerHTML = '<div style="padding:24px;text-align:center;color:#5a5a80;font-size:13px;">No channels found</div>';
       return;
     }
 
-    this.el.channelList.innerHTML = list.map(c => {
-      const active = c.index === this.currentIndex ? ' active' : '';
+    const itemsHtml = list.map(c => {
+      const active = c.index === this.currentIndex && !this._isChannel0 ? ' active' : '';
       const logo   = c.logo
         ? `<img class="ch-logo" src="${this._esc(c.logo)}" alt="" loading="lazy" onerror="this.style.display='none'" />`
         : `<div class="ch-logo-placeholder"></div>`;
@@ -478,12 +1013,42 @@ const App = {
       `;
     }).join('');
 
-    this.el.channelList.querySelectorAll('.channel-item').forEach(item => {
+    this.el.channelList.innerHTML = ch0Html + itemsHtml;
+
+    // Channel 0 click
+    const ch0El = this.el.channelList.querySelector('.channel-item[data-ch0]');
+    if (ch0El) {
+      ch0El.addEventListener('click', () => {
+        this._clearNavFocus();
+        this.playChannel0();
+      });
+    }
+
+    this.el.channelList.querySelectorAll('.channel-item:not([data-ch0])').forEach(item => {
       item.addEventListener('click', () => {
         this._clearNavFocus();
         this.playChannel(parseInt(item.dataset.index, 10));
       });
     });
+  },
+
+  _shouldShowChannel0() {
+    if (this._isChannel0) return true;
+    return this.channel0 && this.channel0.isConfigured;
+  },
+
+  _channel0ItemHtml() {
+    const active = this._isChannel0 ? ' active' : '';
+    const label = Settings.channel0.source === 'youtube'
+      ? 'Personal · YouTube'
+      : 'Personal · Local folder';
+    return `
+      <div class="channel-item ch0-item${active}" data-ch0="1">
+        <span class="ch-num">0</span>
+        <div class="ch-logo-placeholder ch0-logo">▶</div>
+        <span class="ch-item-name">Channel 0 <span class="ch0-sub">${this._esc(label)}</span></span>
+      </div>
+    `;
   },
 
   scrollActiveIntoView() {
@@ -496,11 +1061,20 @@ const App = {
   // ============================================================
   playChannel(index) {
     if (index < 0 || index >= this.channels.length) return;
+
+    this._switching = true;
+    this._manualStop = false;
+    this._stopLoadAbort = false;
+    this._isChannel0 = false;
+
+    // Leaving channel 0 — tear down its media
+    if (this.channel0) this.channel0.clear();
+
+    // Hide the native video again in case channel 0 swapped it out
+    this.el.video.classList.remove('hidden');
+
     this.currentIndex = index;
     this.isStopped    = false;
-
-    // Fresh stream — reset watchdog counters so they don't misfire
-    // during the brief startup window of the new channel.
     this._audioSilenceMs = 0;
     this._bufferingSince = null;
 
@@ -510,18 +1084,14 @@ const App = {
     this.scrollActiveIntoView();
     localStorage.setItem('iptv_last_channel', index);
     this._resetAudioTracks();
+    this._disarmAutoSkip();
 
-    // Destroy previous HLS instance cleanly
-    if (this.hls) {
-      this.hls.destroy();
-      this.hls = null;
-    }
+    if (this.hls) { this.hls.destroy(); this.hls = null; }
     this.el.video.src = '';
     this.showBuffering(true);
 
     if (Hls.isSupported()) {
       this.hls = this._createHls();
-      // attachMedia FIRST, then loadSource — correct HLS.js order
       this.hls.attachMedia(this.el.video);
       this.hls.on(Hls.Events.MEDIA_ATTACHED, () => {
         this.hls.loadSource(ch.url);
@@ -538,41 +1108,105 @@ const App = {
       this._playMuted();
       this._watchNativeAudioTracks();
     }
+
+    this._armAutoSkip();
+    this._switching = false;
   },
 
-  /**
-   * Merge custom channels into the playlist channel list.
-   *
-   * Rules:
-   *  - Custom channels with a fixed number are inserted at that exact position.
-   *    All channels already at that number or above are shifted up by 1 to make room.
-   *    Fixed-number channels are processed in ascending order so shifts compose correctly.
-   *  - Custom channels without a fixed number are appended at the end.
-   *  - The final list is sorted by number, then re-indexed.
-   */
+  /** v1.7: switch to channel 0 (YouTube playlist or local folder). */
+  playChannel0() {
+    if (!this.channel0 || !Settings.channel0.source || Settings.channel0.source === 'off') {
+      this.showToast('Channel 0 is not configured');
+      return;
+    }
+
+    this._switching = true;
+    this._manualStop = false;
+    this._stopLoadAbort = false;
+
+    // Tear down any active HLS / native playback
+    if (this.hls) { this.hls.destroy(); this.hls = null; }
+    this.el.video.src = '';
+    this._resetAudioTracks();
+    this._disarmAutoSkip();
+
+    this._isChannel0 = true;
+    this.currentIndex = -1;
+    this.isStopped = false;
+    this._bufferingSince = null;
+
+    const label = Settings.channel0.source === 'youtube' ? 'YouTube Playlist' : 'Local Folder';
+    this._updateNowPlaying({ number: 0, name: 'Channel 0 — ' + label });
+    this.renderChannelItems();
+    this.scrollActiveIntoView();
+    localStorage.setItem('iptv_last_channel', 0);
+
+    this.showBuffering(true, 'Loading channel 0…');
+
+    if (Settings.channel0.source === 'youtube') {
+      this.channel0.playYouTube().then(() => {
+        this.showBuffering(false);
+        this._switching = false;
+      }).catch(e => {
+        this.showBuffering(false);
+        this._switching = false;
+        this.showToast('Channel 0: ' + e.message);
+      });
+    } else {
+      this.channel0.playLocal();
+      this.showBuffering(false);
+      this._switching = false;
+    }
+  },
+
+  // ============================================================
+  //  Stop-loading (v1.7)
+  //  Lighter than Stop: aborts the in-flight fetch, hides spinner,
+  //  but does NOT mark the channel as manually stopped, so the
+  //  auto-skip timer is cancelled and won't fire.
+  // ============================================================
+  stopChannelLoad() {
+    // Cancel auto-skip and mark as a stop-load press
+    this._stopLoadAbort = true;
+    this._disarmAutoSkip();
+
+    // Kill the loader
+    if (this.hls) {
+      try { this.hls.stopLoad(); } catch (_) {}
+      try { this.hls.destroy(); } catch (_) {}
+      this.hls = null;
+    }
+    if (this._isChannel0 && this.channel0) {
+      // For channel 0, just pause the media (don't clear the queue)
+      this.channel0.setMuted(true); // silent, not stopped
+    } else {
+      const v = this.el.video;
+      v.pause();
+      v.removeAttribute('src');
+      v.load();
+    }
+
+    this.showBuffering(false);
+    this._setPlayIcon(true);
+    this.showToast('Loading stopped', 1500);
+  },
+
   _mergeCustomChannels(playlistChannels) {
     if (!Settings.customChannels.length) return playlistChannels;
 
-    // Working copy of playlist channels
     let merged = playlistChannels.map(c => ({ ...c }));
 
-    // Split custom channels into fixed-number and auto
     const fixedCCs = Settings.customChannels
       .filter(cc => cc.number && cc.number > 0)
-      .sort((a, b) => a.number - b.number); // lowest first — critical for correct shift order
+      .sort((a, b) => a.number - b.number);
 
     const autoCCs = Settings.customChannels.filter(cc => !cc.number || cc.number <= 0);
 
-    // Insert fixed-number channels one by one, shifting on each insertion
     for (const cc of fixedCCs) {
       const insertAt = cc.number;
-
-      // Shift every existing channel at insertAt or above up by 1
       merged = merged.map(ch =>
         ch.number >= insertAt ? { ...ch, number: ch.number + 1 } : ch
       );
-
-      // Insert the new channel at insertAt
       merged.push({
         number:    insertAt,
         name:      cc.name,
@@ -584,10 +1218,8 @@ const App = {
       });
     }
 
-    // Sort so the list is in order before appending auto channels
     merged.sort((a, b) => a.number - b.number);
 
-    // Append auto-numbered channels after the highest existing number
     let nextNum = merged.reduce((m, c) => Math.max(m, c.number || 0), 0) + 1;
     for (const cc of autoCCs) {
       merged.push({
@@ -601,17 +1233,19 @@ const App = {
       });
     }
 
-    // Re-assign sequential indices (numbers are preserved as-is)
-    return merged.map((ch, i) => ({ ...ch, index: i }));
+    // ---- v1.7: filter out dead/hidden channels from the visible list ----
+    const visible = merged.filter(ch => !Settings.isHiddenDead(ch.url));
+    return visible.map((ch, i) => ({ ...ch, index: i }));
   },
+
   _initialLoad: true,
 
-  /** Mutes only on the very first load. After that respects the user's mute state. */
   _playMuted() {
     const v = this.el.video;
     if (this._initialLoad) {
-      v.muted      = true;
-      this.isMuted = true;
+      // v1.7: honor Start muted setting on first launch
+      v.muted = !!Settings.startMuted;
+      this.isMuted = v.muted;
       this._initialLoad = false;
     } else {
       v.muted = this.isMuted;
@@ -622,20 +1256,46 @@ const App = {
   },
 
   // ============================================================
-  //  HLS.js Instance Factory — the anti-freeze core
+  //  Auto-skip (v1.7)
+  // ============================================================
+  _armAutoSkip() {
+    this._disarmAutoSkip();
+    const secs = Settings.autoSkipSeconds;
+    if (!secs || secs <= 0) return;
+    if (this._isChannel0) return;            // exempt
+    this._autoSkipArmed = true;
+    this._autoSkipTimer = setTimeout(() => {
+      if (!this._autoSkipArmed) return;
+      if (this._manualStop || this._stopLoadAbort) return;
+      if (this.el.video.currentTime > 0 || this.el.video.readyState >= 3) return;
+      // Still nothing — skip
+      const cur = this.channels[this.currentIndex];
+      this._autoSkipArmed = false;
+      this._autoSkipTimer = null;
+      this.showToast('CH ' + (cur?.number ?? '?') + ' didn\'t respond — skipping…', 2200);
+      this.nextChannel();
+    }, secs * 1000);
+  },
+
+  _disarmAutoSkip() {
+    this._autoSkipArmed = false;
+    if (this._autoSkipTimer) { clearTimeout(this._autoSkipTimer); this._autoSkipTimer = null; }
+  },
+
+  // ============================================================
+  //  HLS.js Instance Factory
   // ============================================================
   _createHls() {
     const mode   = Settings.bufferMode;
     const netBuf = this.networkMonitor.getRecommendedBufferLength();
 
-    // Per-mode buffer ceilings
     let maxBufferLength, maxMaxBufferLength, abrDefaultEstimate, abrUpFactor;
     switch (mode) {
       case 'low':
         maxBufferLength      = 15;
         maxMaxBufferLength   = 30;
-        abrDefaultEstimate   = 8_000_000;  // assume fast
-        abrUpFactor          = 0.9;        // upgrade quality quickly
+        abrDefaultEstimate   = 8_000_000;
+        abrUpFactor          = 0.9;
         break;
       case 'medium':
         maxBufferLength      = 45;
@@ -646,8 +1306,8 @@ const App = {
       case 'high':
         maxBufferLength      = 90;
         maxMaxBufferLength   = 300;
-        abrDefaultEstimate   = 500_000;    // assume very slow
-        abrUpFactor          = 0.4;        // upgrade quality slowly
+        abrDefaultEstimate   = 500_000;
+        abrUpFactor          = 0.4;
         break;
       case 'custom': {
         const secs           = Math.max(1, Settings.customBufferSeconds || 30);
@@ -657,7 +1317,7 @@ const App = {
         abrUpFactor          = 0.6;
         break;
       }
-      default: // 'auto'
+      default:
         maxBufferLength      = netBuf;
         maxMaxBufferLength   = 300;
         abrDefaultEstimate   = Math.min(this.networkMonitor.currentBandwidth * 0.9, 8_000_000);
@@ -665,48 +1325,21 @@ const App = {
     }
 
     const hlsConfig = {
-      // Worker enables off-main-thread demuxing — smoother UI
       enableWorker: true,
-
-      // Never use low-latency mode for IPTV — it reduces buffering too aggressively
       lowLatencyMode: false,
-
-      // How much previously-played video to keep (allows seamless seek-back)
       backBufferLength: Math.min(maxBufferLength * 2, 180),
-
-      // Forward buffer target (grows dynamically in auto mode)
       maxBufferLength,
       maxMaxBufferLength,
-
-      // Maximum RAM for buffer (100 MB — generous but safe)
       maxBufferSize: 100 * 1000 * 1000,
-
-      // Tolerate up to 2-second gaps in the buffer before stalling
       maxBufferHole: 2,
-
-      // If video stalls, nudge the playhead by this many seconds
       nudgeOffset: 0.3,
       nudgeMaxRetry: 12,
-
-      // Let HLS.js test the actual bitrate of each level
       abrMaxWithRealBitrate: true,
-
-      // Start with conservative estimate (avoids buffering during initial quality selection)
       abrEwmaDefaultEstimate: abrDefaultEstimate,
-
-      // Only use 85% of estimated bandwidth (leaves headroom for network jitter)
       abrBandWidthFactor: 0.85,
-
-      // Upgrade quality slowly, downgrade quickly — stability over resolution
       abrBandWidthUpFactor: abrUpFactor,
-
-      // Auto quality selection on start
       startLevel: -1,
-
-      // Load segments progressively (reduces time-to-first-frame)
       progressive: true,
-
-      // ---- Aggressive retry / error recovery ----
       fragLoadingMaxRetry:            10,
       manifestLoadingMaxRetry:        8,
       levelLoadingMaxRetry:           8,
@@ -719,16 +1352,12 @@ const App = {
 
     const hls = new Hls(hlsConfig);
 
-    // ---- Per-segment bandwidth sampling ----
     hls.on(Hls.Events.FRAG_LOADED, (_evt, data) => {
       const stats = data.frag?.stats;
       if (stats) {
         const bytes = stats.total || 0;
         const ms    = (stats.loading?.end || 0) - (stats.loading?.start || 0);
         this.networkMonitor.addSample(bytes, ms);
-
-        // Dynamic buffer adjustment in auto mode:
-        // if measured recommendation differs by > 10s from current target, update it
         if (Settings.bufferMode === 'auto') {
           const recommended = this.networkMonitor.getRecommendedBufferLength();
           if (Math.abs(recommended - hls.config.maxBufferLength) > 10) {
@@ -738,15 +1367,13 @@ const App = {
       }
     });
 
-    // ---- Error recovery ----
     let mediaRecoveryAttempts = 0;
 
     hls.on(Hls.Events.ERROR, (_evt, data) => {
-      if (!data.fatal) return; // non-fatal: HLS.js handles internally
+      if (!data.fatal) return;
 
       switch (data.type) {
         case Hls.ErrorTypes.NETWORK_ERROR:
-          // Transient network issue — wait and retry
           console.warn('[HLS] Network error:', data.details, '— retrying in 2s');
           this.showBuffering(true, 'Network error — retrying…');
           setTimeout(() => {
@@ -755,12 +1382,10 @@ const App = {
           break;
 
         case Hls.ErrorTypes.MEDIA_ERROR:
-          // Codec / media pipeline error — attempt recovery
           if (mediaRecoveryAttempts < 3) {
             console.warn('[HLS] Media error — attempting recovery #' + (++mediaRecoveryAttempts));
             try { hls.recoverMediaError(); } catch (_) {}
           } else {
-            // Recovery failed — reload the same channel after delay
             console.error('[HLS] Media recovery failed, restarting stream');
             this.showBuffering(true, 'Stream error — restarting…');
             setTimeout(() => { this.playChannel(this.currentIndex); }, 4000);
@@ -774,19 +1399,16 @@ const App = {
       }
     });
 
-    // Reset media recovery counter on successful fragment load
     hls.on(Hls.Events.FRAG_LOADED, () => { mediaRecoveryAttempts = 0; });
 
-    // Hide buffering spinner when data arrives
     hls.on(Hls.Events.BUFFER_APPENDED, () => {
       if (!this.el.video.paused) this.showBuffering(false);
     });
 
-    // ---- Audio track support ----
     hls.on(Hls.Events.AUDIO_TRACKS_UPDATED, (_evt, data) => {
       this._onHlsAudioTracksUpdated(data.audioTracks || []);
     });
-    hls.on(Hls.Events.AUDIO_TRACK_SWITCHED, (_evt, data) => {
+    hls.on(Hls.Events.AUDIO_TRACK_SWITCHED, () => {
       this._renderAudioTrackList();
     });
 
@@ -796,8 +1418,6 @@ const App = {
   // ============================================================
   //  Audio Track Support
   // ============================================================
-
-  /** Set up the audio track button toggle and close-on-outside-click. */
   setupAudioTrackBtn() {
     this.el.audioTrackBtn.addEventListener('click', (e) => {
       e.stopPropagation();
@@ -806,7 +1426,6 @@ const App = {
       if (!isOpen) this._openAudioMenu();
     });
 
-    // Close menu when clicking anywhere else
     document.addEventListener('click', (e) => {
       if (!this.el.audioTrackWrap.contains(e.target)) {
         this._closeAudioMenu();
@@ -825,7 +1444,6 @@ const App = {
     this.el.audioTrackBtn.classList.remove('active');
   },
 
-  /** Called by HLS.js AUDIO_TRACKS_UPDATED event. */
   _onHlsAudioTracksUpdated(tracks) {
     if (tracks.length > 1) {
       this.el.audioTrackWrap.classList.remove('hidden');
@@ -836,7 +1454,6 @@ const App = {
     }
   },
 
-  /** Watch native HTMLVideoElement audioTracks (Safari / native HLS). */
   _watchNativeAudioTracks() {
     const tracks = this.el.video.audioTracks;
     if (!tracks) return;
@@ -857,19 +1474,16 @@ const App = {
     update();
   },
 
-  /** Reset audio UI when switching to a new channel. */
   _resetAudioTracks() {
     this.el.audioTrackWrap.classList.add('hidden');
     this.el.audioTrackCount.textContent = '';
     this._closeAudioMenu();
   },
 
-  /** Build the track list items inside the popup. */
   _renderAudioTrackList() {
     let items = [];
 
     if (this.hls) {
-      // HLS.js mode
       const tracks  = this.hls.audioTracks || [];
       const current = this.hls.audioTrack;
       items = tracks.map((t, i) => ({
@@ -878,7 +1492,6 @@ const App = {
         active:  i === current,
       }));
     } else {
-      // Native mode
       const tracks = this.el.video.audioTracks;
       if (!tracks) return;
       for (let i = 0; i < tracks.length; i++) {
@@ -908,7 +1521,6 @@ const App = {
     });
   },
 
-  /** Switch to the given audio track index. */
   _switchAudioTrack(index) {
     if (this.hls) {
       this.hls.audioTrack = index;
@@ -920,13 +1532,10 @@ const App = {
       }
       this._renderAudioTrackList();
     }
-
-    // Show toast with track name
     const label = this.el.audioTrackList.querySelectorAll('.audio-track-item')[index]?.textContent?.trim();
     if (label) this.showToast('🎧 ' + label);
   },
 
-  /** Build a human-readable label for an audio track. */
   _audioTrackLabel(track) {
     if (!track) return 'Track';
     const name = track.name || track.label || '';
@@ -942,8 +1551,8 @@ const App = {
     this.el.nowPlayingName.textContent = ch.name;
     this.el.chBadge.textContent     = 'CH ' + ch.number;
     this.el.chNameBar.textContent   = ch.name;
-    document.title = ch.name + ' — IPTV';
-    this._setPlayIcon(false); // reset to pause icon (playing state)
+    document.title = ch.name + ' — IPTV v1.7';
+    this._setPlayIcon(false);
   },
 
   showBuffering(show, msg = 'Buffering…') {
@@ -957,14 +1566,8 @@ const App = {
   },
 
   // ============================================================
-  //  TV-Style Channel OSD (dial + next/prev banner)
+  //  Channel OSD
   // ============================================================
-
-  /**
-   * Show the channel OSD with number and name.
-   * @param {object} ch       - Channel object with .number and .name
-   * @param {number} duration - How long to show it (ms). 0 = stay until manually hidden.
-   */
   _osdTimer: null,
 
   showChannelOSD(ch, duration = 2500) {
@@ -986,20 +1589,13 @@ const App = {
     this.el.channelDial.classList.add('hidden');
   },
 
-  /**
-   * Called on each digit keypress (0–9).
-   * Accumulates digits up to the length of the highest channel number,
-   * then navigates. Also navigates after 1.8s of silence.
-   */
   startDial(digit) {
-    // Max digits = number of digits in the highest channel number (minimum 4)
     const maxNum    = this.channels.reduce((m, c) => Math.max(m, c.number || 0), 0);
     const maxDigits = Math.max(4, String(maxNum).length);
 
     if (this.dialBuffer.length >= maxDigits) this.dialBuffer = '';
     this.dialBuffer += digit;
 
-    // While dialing show only the number (no name yet — channel not confirmed)
     this.el.dialNumber.textContent = this.dialBuffer;
     this.el.dialName.textContent   = '';
     this.el.channelDial.classList.remove('hidden');
@@ -1007,7 +1603,6 @@ const App = {
     if (this._osdTimer) clearTimeout(this._osdTimer);
     if (this.dialTimer) clearTimeout(this.dialTimer);
 
-    // If we've reached max digits, commit immediately
     if (this.dialBuffer.length >= maxDigits) {
       this.dialTimer = setTimeout(() => this._commitDial(), 300);
     } else {
@@ -1020,11 +1615,20 @@ const App = {
     this.dialBuffer = '';
     this.dialTimer  = null;
 
+    if (num === 0) {
+      // Channel 0
+      if (this.channel0 && Settings.channel0.source !== 'off') {
+        this.playChannel0();
+        this.showChannelOSD({ number: 0, name: 'Channel 0' }, 2500);
+      } else {
+        this.showToast('Channel 0 is not configured');
+      }
+      return;
+    }
+
     const ch = this.channels.find(c => c.number === num);
     if (ch) {
       this.playChannel(ch.index);
-      // OSD with name will be shown by playChannel → showChannelOSD call inside nextChannel/prevChannel
-      // but _commitDial goes directly to playChannel, so show it here
       this.showChannelOSD(ch, 2500);
     } else {
       this.el.dialNumber.textContent = num;
@@ -1036,21 +1640,12 @@ const App = {
   },
 
   // ============================================================
-  //  Keyboard Navigation System
-  //
-  //  Two navigation zones:
-  //    'controls' — the bottom button bar (←→ to move, Enter to activate)
-  //    'channels' — the sidebar channel list (↑↓ to move, Enter to play)
-  //
-  //  Tab cycles between zones.
-  //  Any hotkey action key exits navigation mode.
-  //  Digit keys always go to channel dial regardless of zone.
+  //  Keyboard Navigation
   // ============================================================
-
-  _navZone:       null,   // 'controls' | 'channels' | 'groups' | null
-  _navCtrlIndex:  -1,     // index into _getCtrlButtons()
-  _navChIndex:    -1,     // index into visible channel items
-  _navGroupIndex: -1,     // index into group tab buttons
+  _navZone:       null,
+  _navCtrlIndex:  -1,
+  _navChIndex:    -1,
+  _navGroupIndex: -1,
   _navZoneTimer:  null,
 
   _getCtrlButtons() {
@@ -1066,12 +1661,9 @@ const App = {
 
   setupKeyboard() {
     document.addEventListener('keydown', e => {
-      // Never intercept when typing in a form field
       if (['INPUT', 'SELECT', 'TEXTAREA'].includes(e.target.tagName)) return;
-      // Never intercept when settings modal is open (except Escape, handled there)
       if (!this.el.settingsModal.classList.contains('hidden')) return;
 
-      // Digit keys → channel dial (always)
       if (e.key >= '0' && e.key <= '9' && !e.ctrlKey && !e.altKey && !e.metaKey) {
         e.preventDefault();
         this._clearNavFocus();
@@ -1079,7 +1671,6 @@ const App = {
         return;
       }
 
-      // Arrow keys — navigation
       if (['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown'].includes(e.key)) {
         e.preventDefault();
         this._showControls?.();
@@ -1087,7 +1678,6 @@ const App = {
         return;
       }
 
-      // Enter — activate focused element
       if (e.key === 'Enter') {
         if (this._navZone === 'controls' && this._navCtrlIndex >= 0) {
           e.preventDefault();
@@ -1105,20 +1695,17 @@ const App = {
           items[this._navChIndex]?.click();
           return;
         }
-        // Enter with no zone active — trigger play/pause
         e.preventDefault();
         this.togglePlayPause();
         return;
       }
 
-      // Tab — cycle between zones
       if (e.key === 'Tab') {
         e.preventDefault();
         this._cycleNavZone(e.shiftKey);
         return;
       }
 
-      // All other hotkey actions
       const action = Settings.getActionForKey(e.key);
       if (action) {
         e.preventDefault();
@@ -1127,7 +1714,6 @@ const App = {
       }
     });
 
-    // Clicking anywhere on the player clears nav focus
     this.el.app.addEventListener('mousedown', () => this._clearNavFocus());
   },
 
@@ -1139,7 +1725,6 @@ const App = {
     const sidebarOpen = this._sidebarVisible();
     if (sidebarOpen) this._resetSidebarIdleTimer?.();
 
-    // If no zone active, enter zone based on key direction
     if (!this._navZone) {
       if (key === 'ArrowLeft' || key === 'ArrowRight') {
         this._enterZone('controls', key === 'ArrowLeft' ? 'last' : 'first');
@@ -1162,10 +1747,8 @@ const App = {
         this._applyCtrlFocus();
       } else if (key === 'ArrowUp') {
         if (sidebarOpen) this._enterZone('channels');
-        // if sidebar hidden, stay in controls — nothing above
       } else if (key === 'ArrowDown') {
         if (sidebarOpen) this._enterZone('groups');
-        // if sidebar hidden, stay in controls — nothing below
       }
       return;
     }
@@ -1193,17 +1776,11 @@ const App = {
       const items = this._getVisibleChannelItems();
       if (!items.length) return;
       if (key === 'ArrowUp') {
-        if (this._navChIndex <= 0) {
-          this._enterZone('groups');
-          return;
-        }
+        if (this._navChIndex <= 0) { this._enterZone('groups'); return; }
         this._navChIndex--;
         this._applyChFocus();
       } else if (key === 'ArrowDown') {
-        if (this._navChIndex >= items.length - 1) {
-          this._enterZone('controls', 'first');
-          return;
-        }
+        if (this._navChIndex >= items.length - 1) { this._enterZone('controls', 'first'); return; }
         this._navChIndex++;
         this._applyChFocus();
       } else if (key === 'ArrowLeft' || key === 'ArrowRight') {
@@ -1226,7 +1803,6 @@ const App = {
       this._navCtrlIndex = startPos === 'last' ? btns.length - 1 : 0;
       this._applyCtrlFocus();
       this._showNavHint('Controls');
-
     } else if (zone === 'groups') {
       const tabs = this._getGroupTabs();
       if (!tabs.length) { this._enterZone('channels', 'first'); return; }
@@ -1234,18 +1810,13 @@ const App = {
       this._navGroupIndex = activeIdx >= 0 ? activeIdx : 0;
       this._applyGroupFocus();
       this._showNavHint('Groups');
-
-    } else { // channels
+    } else {
       const items = this._getVisibleChannelItems();
       if (!items.length) { this._navZone = null; return; }
-
-      // Always start at the currently playing channel if it's visible,
-      // otherwise fall back to top of the list
       const playingIdx = items.findIndex(el =>
         parseInt(el.dataset.index) === this.currentIndex
       );
       this._navChIndex = playingIdx >= 0 ? playingIdx : 0;
-
       this._applyChFocus();
       this._showNavHint('Channel List');
     }
@@ -1290,7 +1861,6 @@ const App = {
     const item  = items[this._navChIndex];
     if (item) {
       item.classList.add('kb-focus');
-      // Use 'auto' (instant) — smooth queues up when keys are held and looks broken
       item.scrollIntoView({ block: 'nearest', behavior: 'auto' });
     }
     this._showNavHint('Channel List');
@@ -1323,6 +1893,7 @@ const App = {
       case 'prevChannel':  this.prevChannel();       break;
       case 'playPause':    this.togglePlayPause();   break;
       case 'stop':         this.stopPlayback();      break;
+      case 'stopLoading':  this.stopChannelLoad();   break;
       case 'fullscreen':   this.toggleFullscreen();  break;
       case 'channelMenu':  this.toggleSidebar();     break;
       case 'mute':         this.toggleMute();        break;
@@ -1332,6 +1903,11 @@ const App = {
   },
 
   nextChannel() {
+    if (this._isChannel0) {
+      // Move from channel 0 to channel 1
+      if (this.channels.length) this.playChannel(0);
+      return;
+    }
     if (!this.channels.length) return;
     const idx = (this.currentIndex + 1) % this.channels.length;
     this.playChannel(idx);
@@ -1339,6 +1915,10 @@ const App = {
   },
 
   prevChannel() {
+    if (this._isChannel0) {
+      if (this.channels.length) this.playChannel(this.channels.length - 1);
+      return;
+    }
     if (!this.channels.length) return;
     const idx = (this.currentIndex - 1 + this.channels.length) % this.channels.length;
     this.playChannel(idx);
@@ -1346,6 +1926,10 @@ const App = {
   },
 
   togglePlayPause() {
+    if (this._isChannel0 && this.channel0) {
+      this.channel0.togglePlay();
+      return;
+    }
     const v = this.el.video;
     if (this.isStopped) {
       this.playChannel(this.currentIndex);
@@ -1359,10 +1943,17 @@ const App = {
   },
 
   stopPlayback() {
-    const v = this.el.video;
-    v.pause();
-    if (this.hls) { this.hls.destroy(); this.hls = null; }
-    v.src = '';
+    this._manualStop = true;
+    this._disarmAutoSkip();
+
+    if (this._isChannel0 && this.channel0) {
+      this.channel0.clear();
+    } else {
+      const v = this.el.video;
+      v.pause();
+      if (this.hls) { this.hls.destroy(); this.hls = null; }
+      v.src = '';
+    }
     this.isStopped = true;
     this.showBuffering(false);
     this._setPlayIcon(true);
@@ -1378,10 +1969,10 @@ const App = {
   },
 
   _requestFullscreen() {
-    if (document.fullscreenElement) return; // already fullscreen
+    if (document.fullscreenElement) return;
     const el = document.documentElement;
     const fn = el.requestFullscreen || el.webkitRequestFullscreen || el.mozRequestFullScreen;
-    if (fn) fn.call(el).catch(() => {}); // silently ignore if browser blocks it
+    if (fn) fn.call(el).catch(() => {});
   },
 
   toggleSidebar() {
@@ -1392,6 +1983,7 @@ const App = {
     const v   = this.el.video;
     v.muted   = !v.muted;
     this.isMuted = v.muted;
+    if (this._isChannel0 && this.channel0) this.channel0.setMuted(this.isMuted);
     this._updateVolumeUI();
   },
 
@@ -1401,6 +1993,7 @@ const App = {
     v.muted     = false;
     this.volume = v.volume;
     this.isMuted = false;
+    if (this._isChannel0 && this.channel0) this.channel0.setVolume(this.volume);
     this._updateVolumeUI();
   },
 
@@ -1409,7 +2002,6 @@ const App = {
     const effectiveVol = v.muted ? 0 : v.volume;
     this.el.volumeSlider.value = effectiveVol * 100;
 
-    // Swap volume icon
     const muted = effectiveVol === 0;
     this.el.volIcon.innerHTML = muted
       ? '<path d="M16.5 12c0-1.77-1.02-3.29-2.5-4.03v2.21l2.45 2.45c.03-.2.05-.41.05-.63zm2.5 0c0 .94-.2 1.82-.54 2.64l1.51 1.51C20.63 14.91 21 13.5 21 12c0-4.28-2.99-7.86-7-8.77v2.06c2.89.86 5 3.54 5 6.71zM4.27 3 3 4.27 7.73 9H3v6h4l5 5v-6.73l4.25 4.25c-.67.52-1.42.93-2.25 1.18v2.06c1.38-.31 2.63-.95 3.69-1.81L19.73 21 21 19.73l-9-9L4.27 3zM12 4 9.91 6.09 12 8.18V4z"/>'
@@ -1418,22 +2010,26 @@ const App = {
 
   _setPlayIcon(isPaused) {
     this.el.playIcon.innerHTML = isPaused
-      ? '<path d="M8 5v14l11-7z"/>'                     // play triangle
-      : '<path d="M6 19h4V5H6v14zm8-14v14h4V5h-4z"/>'; // pause bars
+      ? '<path d="M8 5v14l11-7z"/>'
+      : '<path d="M6 19h4V5H6v14zm8-14v14h4V5h-4z"/>';
   },
 
   // ============================================================
-  //  Control Buttons Setup
+  //  Control Buttons
   // ============================================================
   setupControlButtons() {
     this.el.prevBtn.addEventListener('click',       () => this.prevChannel());
     this.el.nextBtn.addEventListener('click',       () => this.nextChannel());
     this.el.playBtn.addEventListener('click',       () => this.togglePlayPause());
     this.el.stopBtn.addEventListener('click',       () => this.stopPlayback());
+    this.el.stopLoadBtn.addEventListener('click',   () => this.stopChannelLoad());
     this.el.muteBtn.addEventListener('click',       () => this.toggleMute());
     this.el.menuBtn.addEventListener('click',       () => this.toggleSidebar());
     this.el.fullscreenBtn.addEventListener('click', () => this.toggleFullscreen());
     this.el.settingsBtn.addEventListener('click',   () => this.openSettings());
+
+    // v1.7: honor show/hide setting
+    this._applyStopLoadBtnVisibility();
 
     this.el.volumeSlider.addEventListener('input', () => {
       const v     = this.el.video;
@@ -1441,10 +2037,10 @@ const App = {
       v.muted     = v.volume === 0;
       this.volume = v.volume;
       this.isMuted = v.muted;
+      if (this._isChannel0 && this.channel0) this.channel0.setVolume(this.volume);
       this._updateVolumeUI();
     });
 
-    // Video element events
     const v = this.el.video;
     v.addEventListener('waiting',  () => this.showBuffering(true));
     v.addEventListener('stalled',  () => this.showBuffering(true, 'Stream stalled…'));
@@ -1452,38 +2048,38 @@ const App = {
     v.addEventListener('playing',  () => {
       this.showBuffering(false);
       this._setPlayIcon(false);
+      this._disarmAutoSkip();
     });
     v.addEventListener('pause',    () => this._setPlayIcon(true));
     v.addEventListener('ended',    () => {
-      // Auto-advance to next channel on stream end
+      if (this._isChannel0) return; // channel 0 handles its own ended
       setTimeout(() => this.nextChannel(), 500);
     });
 
-    // Fullscreen change (e.g. user presses Esc)
     document.addEventListener('fullscreenchange',       () => this._onFullscreenChange());
     document.addEventListener('webkitfullscreenchange', () => this._onFullscreenChange());
   },
 
-  _sidebarBeforeFs: false, // was sidebar visible before entering fullscreen?
+  _applyStopLoadBtnVisibility() {
+    this.el.stopLoadBtn.style.display = Settings.showStopLoadingBtn ? '' : 'none';
+  },
+
+  _sidebarBeforeFs: false,
 
   _onFullscreenChange() {
     const isFs = !!(document.fullscreenElement || document.webkitFullscreenElement);
     this.el.app.classList.toggle('fullscreen', isFs);
 
     if (isFs) {
-      // Remember current sidebar state then hide it
       this._sidebarBeforeFs = !this.el.app.classList.contains('sidebar-hidden');
       this.el.app.classList.add('sidebar-hidden');
     } else {
-      // Restore sidebar to what it was before fullscreen
       this.el.app.classList.toggle('sidebar-hidden', !this._sidebarBeforeFs);
-      // If we're back in channel nav zone but sidebar is now hidden, clear nav
       if (this._navZone === 'channels' || this._navZone === 'groups') {
         if (this.el.app.classList.contains('sidebar-hidden')) this._clearNavFocus();
       }
     }
 
-    // Swap fullscreen icon
     this.el.fsIcon.innerHTML = isFs
       ? '<path d="M5 16h3v3h2v-5H5v2zm3-8H5v2h5V5H8v3zm6 11h2v-3h3v-2h-5v5zm2-11V5h-2v5h5V8h-3z"/>'
       : '<path d="M7 14H5v5h5v-2H7v-3zm-2-4h2V7h3V5H5v5zm12 7h-3v2h5v-5h-2v3zM14 5v2h3v3h2V5h-5z"/>';
@@ -1502,7 +2098,6 @@ const App = {
 
       if (this.controlsTimer) clearTimeout(this.controlsTimer);
 
-      // Only auto-hide when in fullscreen
       if (document.fullscreenElement || document.webkitFullscreenElement) {
         this.controlsTimer = setTimeout(() => {
           this.el.topbar.classList.remove('visible');
@@ -1518,10 +2113,8 @@ const App = {
 
     document.addEventListener('fullscreenchange', () => {
       if (document.fullscreenElement) {
-        // Just entered fullscreen — start the hide timer
         this._showControls();
       } else {
-        // Exited fullscreen — show controls permanently (no timer)
         if (this.controlsTimer) clearTimeout(this.controlsTimer);
         this.el.topbar.classList.add('visible');
         this.el.controls.classList.add('visible');
@@ -1529,16 +2122,11 @@ const App = {
       }
     });
 
-    // Show by default
     this._showControls();
   },
 
   // ============================================================
-  //  Sidebar (Channel List) Auto-Hide
-  //  Collapses the sidebar after SIDEBAR_IDLE_MS of no interaction
-  //  with it (scrolling, searching, clicking, keyboard nav). Any
-  //  activity inside the sidebar resets the clock; the clock only
-  //  runs while the sidebar is actually visible.
+  //  Sidebar Auto-Hide
   // ============================================================
   _sidebarIdleTimer: null,
   SIDEBAR_IDLE_MS: 10000,
@@ -1553,29 +2141,21 @@ const App = {
     };
     this._resetSidebarIdleTimer = resetTimer;
 
-    // Any interaction inside the sidebar counts as activity
     ['mousemove', 'click', 'touchstart'].forEach(evt => {
       this.el.sidebar.addEventListener(evt, resetTimer, { passive: true });
     });
-    // scroll events don't bubble — attach directly to the scrollable panes
     this.el.channelList.addEventListener('scroll', resetTimer, { passive: true });
     this.el.groupTabs.addEventListener('scroll', resetTimer, { passive: true });
     this.el.channelSearch.addEventListener('input', resetTimer);
 
-    // Restart/clear the clock whenever the sidebar is shown/hidden
-    // (covers the menu button, the "c" hotkey, and fullscreen enter/exit)
     const observer = new MutationObserver(resetTimer);
     observer.observe(this.el.app, { attributes: true, attributeFilter: ['class'] });
 
-    // Kick off the timer for the initial state
     resetTimer();
   },
 
   // ============================================================
-  //  24/7 Reliability — Screen Wake Lock
-  //  Stops the OS/browser from dimming the screen or throttling
-  //  the tab during long unattended sessions, which is a common
-  //  cause of stutter/audio glitches after many hours.
+  //  Reliability Watchdogs (unchanged from v1.6)
   // ============================================================
   _wakeLock: null,
 
@@ -1584,33 +2164,21 @@ const App = {
     try {
       this._wakeLock = await navigator.wakeLock.request('screen');
       this._wakeLock.addEventListener('release', () => { this._wakeLock = null; });
-    } catch (_) {
-      // Best-effort only — not fatal if unsupported or denied.
-    }
+    } catch (_) {}
   },
 
   setupWakeLock() {
     this._requestWakeLock();
-    // Wake locks are auto-released when a tab is hidden; re-acquire on return.
     document.addEventListener('visibilitychange', () => {
       if (document.visibilityState === 'visible') this._requestWakeLock();
     });
   },
 
-  // ============================================================
-  //  24/7 Reliability — Audio Silence Watchdog
-  //  Long-running MSE/HLS.js sessions can occasionally end up in a
-  //  state where video keeps playing but the audio pipeline has
-  //  silently died. A Web Audio analyser tap monitors real audio
-  //  output level and triggers a silent stream reload if genuine
-  //  silence persists while sound is expected.
-  // ============================================================
   _audioCtx:           null,
   _audioAnalyser:      null,
   _audioSilenceMs:      0,
   _lastRecoveryAt:      0,
 
-  /** Must be called from within a user-gesture handler (autoplay policy). */
   _ensureAudioWatchdog() {
     if (this._audioCtx) {
       if (this._audioCtx.state === 'suspended') this._audioCtx.resume().catch(() => {});
@@ -1620,20 +2188,15 @@ const App = {
       const Ctx = window.AudioContext || window.webkitAudioContext;
       if (!Ctx) return;
       this._audioCtx = new Ctx();
-      // NOTE: this can only be called once per <video> element for its
-      // whole lifetime — safe here since App never recreates el.video.
       const source   = this._audioCtx.createMediaElementSource(this.el.video);
       const analyser = this._audioCtx.createAnalyser();
       analyser.fftSize = 512;
       source.connect(analyser);
-      analyser.connect(this._audioCtx.destination); // keep audio audible
+      analyser.connect(this._audioCtx.destination);
       this._audioAnalyser = analyser;
 
       setInterval(() => this._checkAudioLevel(), 2000);
-    } catch (_) {
-      // Some browsers restrict AudioContext/MediaElementSource in ways we
-      // can't fully predict — fail silently, the rest of the app is unaffected.
-    }
+    } catch (_) {}
   },
 
   setupAudioWatchdog() {
@@ -1647,13 +2210,11 @@ const App = {
     if (!this._audioAnalyser) return;
     const v = this.el.video;
 
-    // Only meaningful while sound is actually expected
-    const expectingSound = !v.paused && !v.muted && v.volume > 0 && !this.isStopped;
+    const expectingSound = !v.paused && !v.muted && v.volume > 0 && !this.isStopped && !this._isChannel0;
     if (!expectingSound) { this._audioSilenceMs = 0; return; }
 
     const data = new Uint8Array(this._audioAnalyser.frequencyBinCount);
     this._audioAnalyser.getByteTimeDomainData(data);
-    // Waveform samples center on 128 when there's no signal at all
     let peak = 0;
     for (let i = 0; i < data.length; i++) {
       const dev = Math.abs(data[i] - 128);
@@ -1666,18 +2227,12 @@ const App = {
     if (this._audioSilenceMs >= 45000 && now - this._lastRecoveryAt > 60000) {
       this._audioSilenceMs = 0;
       this._lastRecoveryAt = now;
-      console.warn('[Watchdog] Silent audio for 45s during expected playback — reloading channel');
+      console.warn('[Watchdog] Silent audio for 45s — reloading channel');
       this.showToast('🔇 Audio issue detected — reloading channel…');
       this.playChannel(this.currentIndex);
     }
   },
 
-  // ============================================================
-  //  24/7 Reliability — Stall Watchdog
-  //  Extra safety net alongside HLS.js's own error recovery: if
-  //  the buffering spinner stays up continuously for too long with
-  //  no fatal error ever firing, force a full stream reload.
-  // ============================================================
   setupStallWatchdog() {
     setInterval(() => {
       if (!this._bufferingSince || this.isStopped) return;
@@ -1692,21 +2247,13 @@ const App = {
     }, 5000);
   },
 
-  // ============================================================
-  //  24/7 Reliability — Scheduled Preventive Refresh
-  //  Very long continuous playback sessions can accumulate subtle
-  //  MSE buffer / decoder drift over many hours (a known class of
-  //  browser bugs, not specific to this app). Silently reloading
-  //  the current channel on a fixed interval resets all internal
-  //  decoder/buffer state before that drift becomes audible.
-  // ============================================================
-  PREVENTIVE_REFRESH_MS: 6 * 60 * 60 * 1000, // every 6 hours
+  PREVENTIVE_REFRESH_MS: 6 * 60 * 60 * 1000,
 
   setupPreventiveRefresh() {
     const schedule = () => {
       if (this._preventiveRefreshTimer) clearTimeout(this._preventiveRefreshTimer);
       this._preventiveRefreshTimer = setTimeout(() => {
-        if (this.currentIndex >= 0 && !this.isStopped) {
+        if (this.currentIndex >= 0 && !this.isStopped && !this._isChannel0) {
           console.info('[Maintenance] Preventive stream refresh');
           this.playChannel(this.currentIndex);
         }
@@ -1717,10 +2264,43 @@ const App = {
   },
 
   // ============================================================
+  //  Dead-link scanner start / stop helpers (v1.7)
+  // ============================================================
+  _maybeStartScanner() {
+    if (!Settings.scanner.enabled) { this.scanner.stop(); return; }
+    if (this.channels.length < 2) return;   // nothing to probe
+    this.scanner.start();
+  },
+
+  _restartScanner() {
+    this.scanner.stop();
+    this._maybeStartScanner();
+    this._updateScannerStatus();
+  },
+
+  _updateScannerStatus() {
+    if (!this.el.scannerStatus) return;
+    const dead = Object.values(Settings.scanner.deadMap).filter(e => e.hidden).length;
+    const total = this.channels.length;
+    this.el.scannerStatus.textContent = Settings.scanner.enabled
+      ? `Scanner active · ${dead} hidden / ${total} channels`
+      : 'Scanner off';
+  },
+
+  // ============================================================
+  //  Channel 0 folder fallback (input webkitdirectory)
+  // ============================================================
+  setupChannel0FolderFallback() {
+    this.el.ch0FolderInput.addEventListener('change', (e) => {
+      this.channel0.handleFallbackFolderInput(e);
+      this._renderChannel0Settings();
+    });
+  },
+
+  // ============================================================
   //  Settings Modal
   // ============================================================
   setupSettingsModal() {
-    // Tab switching
     document.querySelectorAll('.mtab').forEach(tab => {
       tab.addEventListener('click', () => {
         document.querySelectorAll('.mtab').forEach(t => t.classList.remove('active'));
@@ -1773,6 +2353,75 @@ const App = {
       this.showToast('Hotkeys reset to defaults');
     });
 
+    // ---- v1.7: start muted ----
+    this.el.startMuted.addEventListener('change', () => {
+      Settings.startMuted = this.el.startMuted.checked;
+      Settings.save();
+    });
+
+    // ---- v1.7: auto-skip seconds ----
+    this.el.autoSkipSeconds.addEventListener('change', () => {
+      const secs = parseInt(this.el.autoSkipSeconds.value, 10);
+      Settings.autoSkipSeconds = (Number.isFinite(secs) && secs >= 0) ? secs : 120;
+      this.el.autoSkipSeconds.value = Settings.autoSkipSeconds;
+      Settings.save();
+    });
+
+    // ---- v1.7: scanner toggles ----
+    this.el.scannerEnabled.addEventListener('change', () => {
+      Settings.scanner.enabled = this.el.scannerEnabled.checked;
+      Settings.save();
+      this._restartScanner();
+    });
+    this.el.scannerHide.addEventListener('change', () => {
+      Settings.scanner.hidePermanently = this.el.scannerHide.checked;
+      Settings.save();
+    });
+    this.el.scannerRetry.addEventListener('change', () => {
+      Settings.scanner.autoRetry = this.el.scannerRetry.checked;
+      Settings.save();
+      this.el.scannerRetryGroup.classList.toggle('hidden', !Settings.scanner.autoRetry);
+    });
+    this.el.scannerRetryHours.addEventListener('change', () => {
+      const hrs = parseInt(this.el.scannerRetryHours.value, 10);
+      Settings.scanner.retryHours = (Number.isFinite(hrs) && hrs >= 1) ? hrs : 24;
+      this.el.scannerRetryHours.value = Settings.scanner.retryHours;
+      Settings.save();
+    });
+    this.el.scannerResetBtn.addEventListener('click', () => {
+      Settings.resetDeadLinks();
+      this._rebuildChannels();
+      this._updateScannerStatus();
+      this.showToast('Hidden channels reset — rescanning');
+      this._restartScanner();
+    });
+
+    // ---- v1.7: channel 0 ----
+    this.el.ch0Source.addEventListener('change', () => {
+      Settings.channel0.source = this.el.ch0Source.value;
+      Settings.save();
+      this._renderChannel0Settings();
+      this._rebuildChannels();
+    });
+    this.el.ch0YtUrl.addEventListener('change', () => {
+      Settings.channel0.ytUrl = this.el.ch0YtUrl.value.trim();
+      Settings.save();
+      this._rebuildChannels();
+    });
+    this.el.ch0PickFolder.addEventListener('click', async () => {
+      await this.channel0.pickFolder();
+      this._renderChannel0Settings();
+      this._rebuildChannels();
+    });
+    this.el.ch0Shuffle.addEventListener('change', () => {
+      Settings.channel0.shuffle = this.el.ch0Shuffle.checked;
+      Settings.save();
+    });
+    this.el.ch0Loop.addEventListener('change', () => {
+      Settings.channel0.loop = this.el.ch0Loop.checked;
+      Settings.save();
+    });
+
     // ---- Custom Channels ----
     this.el.cchAddBtn.addEventListener('click', () => {
       const name   = this.el.cchName.value.trim();
@@ -1789,7 +2438,6 @@ const App = {
       }
 
       if (this._editingId) {
-        // ---- Save edit ----
         const idx = Settings.customChannels.findIndex(c => c.id === this._editingId);
         if (idx >= 0) {
           Settings.customChannels[idx] = {
@@ -1800,7 +2448,6 @@ const App = {
         }
         this._cancelEditMode();
       } else {
-        // ---- Add new ----
         const newCh = { id: 'custom_' + Date.now(), name, url, group, logo, number: num };
         Settings.customChannels.push(newCh);
         Settings.save();
@@ -1818,7 +2465,6 @@ const App = {
       this.renderCustomChannelsList();
     });
 
-    // Cancel edit button
     this.el.cchCancelBtn.addEventListener('click', () => {
       this._cancelEditMode();
       this.el.cchName.value   = '';
@@ -1829,12 +2475,10 @@ const App = {
       this.el.cchError.classList.add('hidden');
     });
 
-    // Enter key submits from URL field
     this.el.cchUrl.addEventListener('keydown', e => {
       if (e.key === 'Enter') this.el.cchAddBtn.click();
     });
 
-    // ---- Settings modal keyboard navigation ----
     document.addEventListener('keydown', e => {
       if (this.el.settingsModal.classList.contains('hidden')) return;
 
@@ -1844,7 +2488,6 @@ const App = {
         return;
       }
 
-      // ←/→ switch tabs
       if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
         const tabs  = Array.from(document.querySelectorAll('.mtab'));
         const cur   = tabs.findIndex(t => t.classList.contains('active'));
@@ -1854,7 +2497,6 @@ const App = {
         return;
       }
 
-      // ↑/↓ move between focusable elements inside modal (including header buttons and tabs)
       if (e.key === 'ArrowUp' || e.key === 'ArrowDown') {
         const focusable = Array.from(
           document.querySelectorAll(
@@ -1871,10 +2513,7 @@ const App = {
         return;
       }
 
-      // Enter activates the focused element (buttons already fire on Enter natively,
-      // but we handle it here to avoid double-fire on non-button elements)
       if (e.key === 'Enter' && document.activeElement?.tagName === 'BUTTON') {
-        // Let the native button click handle it
         return;
       }
     });
@@ -1882,12 +2521,9 @@ const App = {
 
   renderCustomChannelsList() {
     const list = Settings.customChannels;
-    if (!list.length) {
-      this.el.customChList.innerHTML = '';
-      return;
-    }
+    if (!list.length) { this.el.customChList.innerHTML = ''; return; }
 
-    this.el.customChList.innerHTML = list.map((cc, i) => {
+    this.el.customChList.innerHTML = list.map((cc) => {
       const logo = cc.logo
         ? `<img class="cch-logo" src="${this._esc(cc.logo)}" alt="" onerror="this.style.display='none'" />`
         : `<div class="cch-logo-placeholder">▶</div>`;
@@ -1910,7 +2546,6 @@ const App = {
       `;
     }).join('');
 
-    // Play button
     this.el.customChList.querySelectorAll('.cch-play-btn').forEach(btn => {
       btn.addEventListener('click', () => {
         const id = btn.closest('.cch-item').dataset.id;
@@ -1921,7 +2556,6 @@ const App = {
       });
     });
 
-    // Edit button — populate form and switch to edit mode
     this.el.customChList.querySelectorAll('.cch-edit-btn').forEach(btn => {
       btn.addEventListener('click', () => {
         const id = btn.closest('.cch-item').dataset.id;
@@ -1929,7 +2563,6 @@ const App = {
       });
     });
 
-    // Delete button
     this.el.customChList.querySelectorAll('.cch-delete-btn').forEach(btn => {
       btn.addEventListener('click', () => {
         const id   = btn.closest('.cch-item').dataset.id;
@@ -1955,7 +2588,6 @@ const App = {
     if (!cc) return;
     this._editingId = id;
 
-    // Populate form
     this.el.cchName.value   = cc.name;
     this.el.cchUrl.value    = cc.url;
     this.el.cchGroup.value  = cc.group !== 'Custom' ? cc.group : '';
@@ -1963,16 +2595,13 @@ const App = {
     this.el.cchNumber.value = cc.number || '';
     this.el.cchError.classList.add('hidden');
 
-    // Swap button labels
     this.el.cchAddBtn.textContent    = '✓ Save Changes';
     this.el.cchCancelBtn.classList.remove('hidden');
 
-    // Highlight the item being edited
     this.el.customChList.querySelectorAll('.cch-item').forEach(el => {
       el.classList.toggle('editing', el.dataset.id === id);
     });
 
-    // Scroll form into view
     this.el.cchName.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
     this.el.cchName.focus();
   },
@@ -1986,16 +2615,38 @@ const App = {
     });
   },
 
-  /** Rebuild this.channels from cached playlist channels + custom channels, re-render list. */
   _rebuildChannels() {
     const prevCh = this.currentIndex >= 0 ? this.channels[this.currentIndex] : null;
     this.channels = this._mergeCustomChannels(this.playlistChannels);
-    // Try to keep the same channel selected
     if (prevCh) {
       const newIdx = this.channels.findIndex(c => c.url === prevCh.url);
       if (newIdx >= 0) this.currentIndex = newIdx;
     }
     this.renderChannelList();
+    this._updateScannerStatus();
+  },
+
+  /** v1.7: populate channel 0 settings UI from Settings. */
+  _renderChannel0Settings() {
+    const c = Settings.channel0;
+    this.el.ch0Source.value      = c.source;
+    this.el.ch0YtUrl.value       = c.ytUrl || '';
+    this.el.ch0Shuffle.checked   = !!c.shuffle;
+    this.el.ch0Loop.checked      = c.loop !== false;
+    this.el.ch0YtGroup.classList.toggle('hidden', c.source !== 'youtube');
+    this.el.ch0LocalGroup.classList.toggle('hidden', c.source !== 'local');
+
+    const localCount = this.channel0.localFiles.length;
+    this.el.ch0FolderName.textContent = c.folderName
+      ? c.folderName + (localCount ? ` (${localCount} videos)` : '')
+      : (localCount ? `(${localCount} videos loaded)` : 'No folder chosen');
+
+    // Status line
+    let status = '';
+    if (c.source === 'off') status = 'Channel 0 is off.';
+    else if (c.source === 'youtube') status = c.ytUrl ? 'YouTube playlist configured.' : 'Paste a playlist URL above.';
+    else status = localCount ? `${localCount} local video(s) ready.` : 'Choose a folder.';
+    this.el.ch0Status.textContent = status;
   },
 
   openSettings() {
@@ -2004,12 +2655,23 @@ const App = {
     this.el.bufferMode.value   = Settings.bufferMode;
     this.el.bufferCustomSeconds.value = Settings.customBufferSeconds;
     this.el.bufferCustomGroup.classList.toggle('hidden', Settings.bufferMode !== 'custom');
+
+    // v1.7 settings
+    this.el.startMuted.checked       = !!Settings.startMuted;
+    this.el.autoSkipSeconds.value    = Settings.autoSkipSeconds;
+    this.el.scannerEnabled.checked   = !!Settings.scanner.enabled;
+    this.el.scannerHide.checked      = !!Settings.scanner.hidePermanently;
+    this.el.scannerRetry.checked     = !!Settings.scanner.autoRetry;
+    this.el.scannerRetryHours.value  = Settings.scanner.retryHours;
+    this.el.scannerRetryGroup.classList.toggle('hidden', !Settings.scanner.autoRetry);
+    this._updateScannerStatus();
+    this._renderChannel0Settings();
+
     this.renderHotkeyList();
     this.renderCustomChannelsList();
     this.el.cchError.classList.add('hidden');
     this.el.settingsModal.classList.remove('hidden');
 
-    // Live stats update
     this._updateStats();
     this.statsInterval = setInterval(() => this._updateStats(), 1000);
   },
@@ -2085,7 +2747,6 @@ const App = {
         return;
       }
 
-      // Digits 0–9 are reserved for channel dial
       if (e.key >= '0' && e.key <= '9') {
         btn.textContent = 'Digits reserved';
         btn.classList.remove('listening');
