@@ -13,7 +13,7 @@
 'use strict';
 
 // ============================================================
-//  NetworkMonitor  (unchanged from v1.6)
+//  NetworkMonitor
 // ============================================================
 class NetworkMonitor {
   constructor() {
@@ -55,28 +55,22 @@ class NetworkMonitor {
 }
 
 // ============================================================
-//  DeadLinkScanner  (v1.7)
-//  Probes other channels' URLs one at a time, low concurrency,
-//  pausing while the player is buffering or switching channels.
+//  DeadLinkScanner
 // ============================================================
 class DeadLinkScanner {
-  /**
-   * @param {App} app
-   */
   constructor(app) {
     this.app            = app;
     this.running        = false;
     this._timer         = null;
     this._cursor        = 0;
     this._probeInFlight = false;
-    this._lastSweepCheck = 0;
   }
 
   start() {
     if (this.running) return;
     if (!Settings.scanner.enabled) return;
     this.running = true;
-    this._schedule(8000); // first probe after a short grace period
+    this._schedule(8000);
   }
 
   stop() {
@@ -93,19 +87,13 @@ class DeadLinkScanner {
     this._timer = null;
     if (!this.running || !Settings.scanner.enabled) { this.running = false; return; }
 
-    // ---- Pause conditions: never compete with the active stream ----
-    const v = this.app.el.video;
     const buffering = this.app._bufferingSince != null;
     const switching = this.app._switching;
-    if (buffering || switching || v.paused && !this.app.isStopped) {
-      // still "watching" but paused — probe gently; only skip if buffering/switching
-    }
     if (buffering || switching) {
       this._schedule(4000);
       return;
     }
 
-    // ---- Auto-retry sweep: if enabled and enough time has passed, unhide old deads ----
     if (Settings.scanner.autoRetry) {
       const now = Date.now();
       const intervalMs = Settings.scanner.retryHours * 3600 * 1000;
@@ -118,12 +106,12 @@ class DeadLinkScanner {
             e.fails  = 0;
           }
         }
+        for (const ch of this.app.channels) delete ch._deadProbedAt;
         Settings.save();
         this.app._rebuildChannels();
       }
     }
 
-    // ---- Find the next candidate (skip channel 0 and the current channel) ----
     const chans = this.app.channels;
     if (!chans.length) { this._schedule(10000); return; }
 
@@ -132,18 +120,16 @@ class DeadLinkScanner {
       this._cursor = (this._cursor + 1) % chans.length;
       const ch = chans[this._cursor];
       if (!ch || ch.index === this.app.currentIndex) { probeCount++; continue; }
-      if (ch.number === 0) { probeCount++; continue; }              // channel 0 is local
+      if (ch.number === 0) { probeCount++; continue; }
       if (ch._deadProbedAt && Date.now() - ch._deadProbedAt < 10 * 60 * 1000) { probeCount++; continue; }
 
       this._probe(ch);
       return;
     }
 
-    // Wrapped the whole list without finding a candidate — back off
     this._schedule(15000);
   }
 
-  /** Lightweight HEAD/GET manifest probe with a short timeout. */
   async _probe(ch) {
     this._probeInFlight = true;
     ch._deadProbedAt = Date.now();
@@ -163,54 +149,50 @@ class DeadLinkScanner {
         }
       }
     } catch (_) {
-      // network errors are treated as failures only after a second attempt in _probeUrl
     } finally {
       this._probeInFlight = false;
-      this._schedule(9000); // ~9s between probes — gentle
+      this._schedule(9000);
     }
   }
 
-  /**
-   * Returns true if the URL looks alive.
-   * Uses AbortController to enforce a 6s timeout, tries direct then a CORS proxy.
-   */
   async _probeUrl(url) {
-    if (!url) return false;
+    if (!url) return true;
+
     const timeoutMs = 6000;
 
-    const tryFetch = async (u, mode) => {
+    const tryFetch = async (u) => {
       const ctrl = new AbortController();
       const t = setTimeout(() => ctrl.abort(), timeoutMs);
       try {
-        const res = await fetch(u, { method: 'GET', mode, signal: ctrl.signal, cache: 'no-store' });
-        // Any 2xx counts as alive; also accept opaque (mode:'no-cors')
-        return res.ok || res.type === 'opaque';
+        const res = await fetch(u, { method: 'GET', mode: 'cors', signal: ctrl.signal, cache: 'no-store' });
+        return { ok: res.ok, status: res.status, type: res.type };
       } catch (_) {
-        return false;
+        return { ok: false, status: 0, type: 'error' };
       } finally {
         clearTimeout(t);
       }
     };
 
-    // Direct first
-    if (await tryFetch(url, 'cors')) return true;
+    const direct = await tryFetch(url);
+    if (direct.ok) return true;
+    if (direct.status === 401 || direct.status === 403) return true;
+    if (direct.status === 404 || direct.status === 410) return false;
+    if (direct.type === 'opaque') return true;
 
-    // Fallback: proxy (so CORS-blocked but alive streams are not hidden)
     const proxied = 'https://corsproxy.io/?' + encodeURIComponent(url);
-    if (await tryFetch(proxied, 'cors')) return true;
+    const viaProxy = await tryFetch(proxied);
+    if (viaProxy.ok) return true;
+    if (viaProxy.status === 401 || viaProxy.status === 403) return true;
+    if (viaProxy.status === 404 || viaProxy.status === 410) return false;
 
-    return false;
+    return true;
   }
 }
 
 // ============================================================
-//  ChannelZero  (v1.7)
-//  Handles the personal media channel: YouTube playlist or local folder.
+//  ChannelZero
 // ============================================================
 class ChannelZero {
-  /**
-   * @param {App} app
-   */
   constructor(app) {
     this.app         = app;
     this.ytIframe    = null;
@@ -222,9 +204,10 @@ class ChannelZero {
     this.localFiles  = [];
     this.localIndex  = 0;
 
-    this._hostEl     = null;   // #media-host container
-    this._mediaEl    = null;   // <video> or iframe
-    this._dirHandle  = null;   // FileSystemDirectoryHandle (Chrome/Edge)
+    this._hostEl     = null;
+    this._mediaEl    = null;
+    this._dirHandle  = null;
+    this._restoring  = false;
     this._ytReadyPromise = null;
   }
 
@@ -234,8 +217,6 @@ class ChannelZero {
     if (c.source === 'local'   && (this.localFiles.length > 0 || c.folderName)) return true;
     return false;
   }
-
-  // ---- Mount / unmount inside the player area ----
 
   _ensureHost() {
     if (this._hostEl) return this._hostEl;
@@ -251,11 +232,6 @@ class ChannelZero {
     this.ytPlayer = null;
   }
 
-  // ============================================================
-  //  YouTube path
-  // ============================================================
-
-  /** Extract a playlist ID from a YouTube playlist URL. */
   _parsePlaylistId(url) {
     try {
       const u = new URL(url);
@@ -263,7 +239,6 @@ class ChannelZero {
     } catch (_) { return ''; }
   }
 
-  /** Load the IFrame API once; returns a promise that resolves with YT. */
   _loadYouTubeApi() {
     if (window.YT && window.YT.Player) return Promise.resolve(window.YT);
     if (this._ytReadyPromise) return this._ytReadyPromise;
@@ -283,13 +258,11 @@ class ChannelZero {
     return this._ytReadyPromise;
   }
 
-  /** Start the YouTube playlist at index 0 (or current). */
   async playYouTube() {
     const c = Settings.channel0;
     const listId = this._parsePlaylistId(c.ytUrl);
     if (!listId) { this.app.showToast('Invalid YouTube playlist link'); return; }
 
-    // Browsers block YT embedded playback on file:// — warn clearly
     if (location.protocol === 'file:') {
       this.app.showToast('YouTube needs http(s):// — serve the app from a web address', 4000);
       return;
@@ -310,12 +283,8 @@ class ChannelZero {
     this.ytIframe.style.height = '100%';
     root.appendChild(this.ytIframe);
 
-    // Clear the native <video> so it doesn't sit on top
     this.app.el.video.src = '';
     if (this.app.hls) { this.app.hls.destroy(); this.app.hls = null; }
-
-    // Build a playlist player. The IFrame API autoplays on load if `autoplay:1`.
-    const startIndex = c.shuffle ? Math.floor(Math.random() * 50) : 0;
 
     this.ytPlayer = new YT.Player('yt-iframe', {
       width: '100%',
@@ -336,23 +305,18 @@ class ChannelZero {
         onReady: (ev) => {
           ev.target.setVolume(Math.round(this.app.volume * 100));
           if (this.app.isMuted) ev.target.mute();
-          // YouTube auto-advances within the playlist; we just listen for state changes.
         },
         onStateChange: (ev) => {
-          // 0 = ended. Without loop, we stop; the playlist should have auto-advanced
-          // already. With loop, the IFrame API replays the playlist.
           if (ev.data === 0 && !Settings.channel0.loop) {
             this.app.showToast('Channel 0: playlist finished');
           }
           if (ev.data === 1) {
-            // playing — clear buffering spinner if any
             this.app.showBuffering(false);
             this.app._disarmAutoSkip();
             this.app._autoSkipArmed = false;
           }
         },
         onError: (ev) => {
-          // 101 / 150 = embedding disabled by owner. Skip to next via nextVideo().
           if (ev.data === 101 || ev.data === 150 || ev.data === 100) {
             this.app.showToast('Video cannot be embedded — skipping…', 1500);
             this.nextVideo();
@@ -361,20 +325,9 @@ class ChannelZero {
       },
     });
 
-    // Auto-skip: channel 0 is exempt per the plan, but a playlist that never starts
-    // would otherwise hang. We arm a light "first-play" timer that disarms on state 1.
     this.app._disarmAutoSkip();
   }
 
-  // ============================================================
-  //  Local folder path
-  // ============================================================
-
-  /**
-   * Trigger the browser's folder picker (File System Access API when available).
-   * Persists a directory handle in IndexedDB so Chrome/Edge can re-open it with
-   * one click after restart.
-   */
   async pickFolder() {
     if (window.showDirectoryPicker) {
       try {
@@ -386,23 +339,19 @@ class ChannelZero {
         await this._loadFromDirectoryHandle(handle);
         return;
       } catch (e) {
-        if (e && e.name === 'AbortError') return; // user cancelled
-        // fall through to fallback
+        if (e && e.name === 'AbortError') return;
       }
     }
-    // Fallback: <input webkitdirectory> (can't remember across sessions)
     const input = document.getElementById('ch0-folder-input');
     input.value = '';
     input.click();
   }
 
-  /** Called by the fallback input's change handler. */
   handleFallbackFolderInput(e) {
     const files = Array.from(e.target.files || []);
     this._loadFiles(files);
     const first = files[0];
     if (first) {
-      // webkitRelativePath starts with "folderName/file"
       const rel = first.webkitRelativePath || '';
       const name = rel.split('/')[0] || 'Folder';
       Settings.channel0.folderName = name;
@@ -410,7 +359,6 @@ class ChannelZero {
     }
   }
 
-  /** Load video files from a FileSystemDirectoryHandle. */
   async _loadFromDirectoryHandle(handle) {
     const files = [];
     for await (const entry of handle.values()) {
@@ -426,7 +374,6 @@ class ChannelZero {
     this.app._rebuildChannels();
   }
 
-  /** Load video files from a flat FileList (fallback path). */
   _loadFiles(fileList) {
     const files = fileList
       .filter(f => this._isVideoFile(f))
@@ -446,7 +393,6 @@ class ChannelZero {
     return /\.(mp4|webm|mkv|mov|m4v|ogg|ogv)$/.test(name);
   }
 
-  // ---- IndexedDB handle persistence (Chrome/Edge) ----
   _idb() {
     return new Promise((resolve, reject) => {
       const req = indexedDB.open('iptv_player_fs', 1);
@@ -469,7 +415,7 @@ class ChannelZero {
         tx.oncomplete = resolve;
         tx.onerror    = () => reject(tx.error);
       });
-    } catch (_) { /* not fatal */ }
+    } catch (_) {}
   }
 
   async _recallHandle() {
@@ -484,10 +430,6 @@ class ChannelZero {
     } catch (_) { return null; }
   }
 
-  /**
-   * Try to re-open the remembered folder. Returns true if access is granted
-   * without a prompt, false if a re-grant click is needed.
-   */
   async tryRestoreFolder() {
     const handle = await this._recallHandle();
     if (!handle) return false;
@@ -498,16 +440,16 @@ class ChannelZero {
         await this._loadFromDirectoryHandle(handle);
         return true;
       }
-      // Needs one click to grant
       return false;
     } catch (_) { return false; }
   }
 
-  // ---- Local playback ----
   playLocal() {
     if (!this.localFiles.length) {
-      // Try to restore a remembered folder silently
+      if (this._restoring) return;
+      this._restoring = true;
       this.tryRestoreFolder().then(ok => {
+        this._restoring = false;
         if (ok) this.playLocal();
         else this.app.showToast('Channel 0: choose a folder in Settings', 3000);
       });
@@ -524,11 +466,9 @@ class ChannelZero {
     host.appendChild(v);
     this._mediaEl = v;
 
-    // Hide the native <video> so the local one is visible
     this.app.el.video.src = '';
     if (this.app.hls) { this.app.hls.destroy(); this.app.hls = null; }
 
-    // Sync mute/volume
     v.muted = this.app.isMuted;
     v.volume = this.app.volume;
 
@@ -561,10 +501,8 @@ class ChannelZero {
     });
   }
 
-  // ---- Shared controls for channel 0 ----
   nextVideo() {
     if (Settings.channel0.source === 'youtube') {
-      // YouTube playlist auto-advances; force next if possible
       try {
         if (this.ytPlayer && this.ytPlayer.nextVideo) this.ytPlayer.nextVideo();
       } catch (_) {}
@@ -627,8 +565,8 @@ const App = {
   currentIndex:    -1,
   hls:            null,
   networkMonitor: new NetworkMonitor(),
-  scanner:        null,   // set in init
-  channel0:       null,   // set in init
+  scanner:        null,
+  channel0:       null,
 
   dialBuffer:   '',
   dialTimer:    null,
@@ -640,19 +578,15 @@ const App = {
   isMuted:    false,
   volume:     1.0,
 
-  // ---- v1.7 state ----
-  _switching:       false,   // true while playChannel() is tearing down/up
-  _isChannel0:      false,   // currently on channel 0
+  _switching:       false,
+  _isChannel0:      false,
   _autoSkipTimer:   null,
   _autoSkipArmed:   false,
-  _manualStop:      false,   // true after a manual Stop, so auto-skip won't fire
-  _stopLoadAbort:   false,   // true after a Stop-loading press
+  _manualStop:      false,
+  _stopLoadAbort:   false,
 
   el: {},
 
-  // ============================================================
-  //  Bootstrap
-  // ============================================================
   init() {
     Settings.load();
     this.cacheElements();
@@ -756,7 +690,6 @@ const App = {
       toast:         $('toast'),
       navZoneHint:   $('nav-zone-hint'),
 
-      // v1.7
       startMuted:        $('start-muted'),
       autoSkipSeconds:   $('auto-skip-seconds'),
       scannerEnabled:    $('scanner-enabled'),
@@ -870,12 +803,14 @@ const App = {
       this.hideSetup();
       this.renderChannelList();
 
-      // Start scanner once we have channels and a working player
       this._maybeStartScanner();
 
-      // Restore last-watched channel or start at 0
       const lastIdx = parseInt(localStorage.getItem('iptv_last_channel') || '0', 10);
-      this.playChannel(Math.min(lastIdx, Math.max(0, this.channels.length - 1)));
+      if (lastIdx === 0 && this.channel0.isConfigured) {
+        this.playChannel0();
+      } else {
+        this.playChannel(Math.min(lastIdx, Math.max(0, this.channels.length - 1)));
+      }
 
       this._requestFullscreen();
 
@@ -1015,7 +950,6 @@ const App = {
 
     this.el.channelList.innerHTML = ch0Html + itemsHtml;
 
-    // Channel 0 click
     const ch0El = this.el.channelList.querySelector('.channel-item[data-ch0]');
     if (ch0El) {
       ch0El.addEventListener('click', () => {
@@ -1067,10 +1001,7 @@ const App = {
     this._stopLoadAbort = false;
     this._isChannel0 = false;
 
-    // Leaving channel 0 — tear down its media
     if (this.channel0) this.channel0.clear();
-
-    // Hide the native video again in case channel 0 swapped it out
     this.el.video.classList.remove('hidden');
 
     this.currentIndex = index;
@@ -1082,9 +1013,10 @@ const App = {
     this._updateNowPlaying(ch);
     this.renderChannelItems();
     this.scrollActiveIntoView();
-    localStorage.setItem('iptv_last_channel', index);
+    localStorage.setItem('iptv_last_channel', ch.number);
     this._resetAudioTracks();
     this._disarmAutoSkip();
+    this._armAutoSkip();
 
     if (this.hls) { this.hls.destroy(); this.hls = null; }
     this.el.video.src = '';
@@ -1109,11 +1041,9 @@ const App = {
       this._watchNativeAudioTracks();
     }
 
-    this._armAutoSkip();
     this._switching = false;
   },
 
-  /** v1.7: switch to channel 0 (YouTube playlist or local folder). */
   playChannel0() {
     if (!this.channel0 || !Settings.channel0.source || Settings.channel0.source === 'off') {
       this.showToast('Channel 0 is not configured');
@@ -1124,7 +1054,6 @@ const App = {
     this._manualStop = false;
     this._stopLoadAbort = false;
 
-    // Tear down any active HLS / native playback
     if (this.hls) { this.hls.destroy(); this.hls = null; }
     this.el.video.src = '';
     this._resetAudioTracks();
@@ -1139,7 +1068,7 @@ const App = {
     this._updateNowPlaying({ number: 0, name: 'Channel 0 — ' + label });
     this.renderChannelItems();
     this.scrollActiveIntoView();
-    localStorage.setItem('iptv_last_channel', 0);
+    localStorage.setItem('iptv_last_channel', '0');
 
     this.showBuffering(true, 'Loading channel 0…');
 
@@ -1161,29 +1090,26 @@ const App = {
 
   // ============================================================
   //  Stop-loading (v1.7)
-  //  Lighter than Stop: aborts the in-flight fetch, hides spinner,
-  //  but does NOT mark the channel as manually stopped, so the
-  //  auto-skip timer is cancelled and won't fire.
   // ============================================================
   stopChannelLoad() {
-    // Cancel auto-skip and mark as a stop-load press
     this._stopLoadAbort = true;
     this._disarmAutoSkip();
 
-    // Kill the loader
-    if (this.hls) {
-      try { this.hls.stopLoad(); } catch (_) {}
-      try { this.hls.destroy(); } catch (_) {}
-      this.hls = null;
-    }
     if (this._isChannel0 && this.channel0) {
-      // For channel 0, just pause the media (don't clear the queue)
-      this.channel0.setMuted(true); // silent, not stopped
+      if (this.channel0._mediaEl) {
+        try { this.channel0._mediaEl.pause(); } catch (_) {}
+      }
+      try { if (this.channel0.ytPlayer) this.channel0.ytPlayer.pauseVideo(); } catch (_) {}
     } else {
+      if (this.hls) {
+        try { this.hls.stopLoad(); } catch (_) {}
+        try { this.hls.destroy(); } catch (_) {}
+        this.hls = null;
+      }
       const v = this.el.video;
       v.pause();
       v.removeAttribute('src');
-      v.load();
+      try { v.load(); } catch (_) {}
     }
 
     this.showBuffering(false);
@@ -1192,14 +1118,15 @@ const App = {
   },
 
   _mergeCustomChannels(playlistChannels) {
-    if (!Settings.customChannels.length) return playlistChannels;
+    if (!Settings.customChannels.length && !Object.keys(Settings.scanner.deadMap).length) {
+      return playlistChannels.map((ch, i) => ({ ...ch, index: i }));
+    }
 
     let merged = playlistChannels.map(c => ({ ...c }));
 
     const fixedCCs = Settings.customChannels
       .filter(cc => cc.number && cc.number > 0)
       .sort((a, b) => a.number - b.number);
-
     const autoCCs = Settings.customChannels.filter(cc => !cc.number || cc.number <= 0);
 
     for (const cc of fixedCCs) {
@@ -1208,13 +1135,9 @@ const App = {
         ch.number >= insertAt ? { ...ch, number: ch.number + 1 } : ch
       );
       merged.push({
-        number:    insertAt,
-        name:      cc.name,
-        url:       cc.url,
-        logo:      cc.logo || '',
-        id:        cc.id   || '',
-        group:     cc.group || 'Custom',
-        _customId: cc.id,
+        number: insertAt, name: cc.name, url: cc.url,
+        logo: cc.logo || '', id: cc.id || '',
+        group: cc.group || 'Custom', _customId: cc.id,
       });
     }
 
@@ -1223,17 +1146,12 @@ const App = {
     let nextNum = merged.reduce((m, c) => Math.max(m, c.number || 0), 0) + 1;
     for (const cc of autoCCs) {
       merged.push({
-        number:    nextNum++,
-        name:      cc.name,
-        url:       cc.url,
-        logo:      cc.logo || '',
-        id:        cc.id   || '',
-        group:     cc.group || 'Custom',
-        _customId: cc.id,
+        number: nextNum++, name: cc.name, url: cc.url,
+        logo: cc.logo || '', id: cc.id || '',
+        group: cc.group || 'Custom', _customId: cc.id,
       });
     }
 
-    // ---- v1.7: filter out dead/hidden channels from the visible list ----
     const visible = merged.filter(ch => !Settings.isHiddenDead(ch.url));
     return visible.map((ch, i) => ({ ...ch, index: i }));
   },
@@ -1243,7 +1161,6 @@ const App = {
   _playMuted() {
     const v = this.el.video;
     if (this._initialLoad) {
-      // v1.7: honor Start muted setting on first launch
       v.muted = !!Settings.startMuted;
       this.isMuted = v.muted;
       this._initialLoad = false;
@@ -1260,19 +1177,25 @@ const App = {
   // ============================================================
   _armAutoSkip() {
     this._disarmAutoSkip();
+    if (this._isChannel0) return;
     const secs = Settings.autoSkipSeconds;
     if (!secs || secs <= 0) return;
-    if (this._isChannel0) return;            // exempt
+
     this._autoSkipArmed = true;
+    const armedFor = this.currentIndex;
     this._autoSkipTimer = setTimeout(() => {
       if (!this._autoSkipArmed) return;
       if (this._manualStop || this._stopLoadAbort) return;
-      if (this.el.video.currentTime > 0 || this.el.video.readyState >= 3) return;
-      // Still nothing — skip
+      if (this.currentIndex !== armedFor) return;
+      if (this._isChannel0) return;
+
+      const v = this.el.video;
+      if (v.currentTime > 0 || v.readyState >= 3) return;
+
       const cur = this.channels[this.currentIndex];
       this._autoSkipArmed = false;
       this._autoSkipTimer = null;
-      this.showToast('CH ' + (cur?.number ?? '?') + ' didn\'t respond — skipping…', 2200);
+      this.showToast('CH ' + (cur?.number ?? '?') + " didn't respond — skipping…", 2200);
       this.nextChannel();
     }, secs * 1000);
   },
@@ -1616,7 +1539,6 @@ const App = {
     this.dialTimer  = null;
 
     if (num === 0) {
-      // Channel 0
       if (this.channel0 && Settings.channel0.source !== 'off') {
         this.playChannel0();
         this.showChannelOSD({ number: 0, name: 'Channel 0' }, 2500);
@@ -1904,7 +1826,6 @@ const App = {
 
   nextChannel() {
     if (this._isChannel0) {
-      // Move from channel 0 to channel 1
       if (this.channels.length) this.playChannel(0);
       return;
     }
@@ -2028,7 +1949,6 @@ const App = {
     this.el.fullscreenBtn.addEventListener('click', () => this.toggleFullscreen());
     this.el.settingsBtn.addEventListener('click',   () => this.openSettings());
 
-    // v1.7: honor show/hide setting
     this._applyStopLoadBtnVisibility();
 
     this.el.volumeSlider.addEventListener('input', () => {
@@ -2052,7 +1972,7 @@ const App = {
     });
     v.addEventListener('pause',    () => this._setPlayIcon(true));
     v.addEventListener('ended',    () => {
-      if (this._isChannel0) return; // channel 0 handles its own ended
+      if (this._isChannel0) return;
       setTimeout(() => this.nextChannel(), 500);
     });
 
@@ -2155,7 +2075,7 @@ const App = {
   },
 
   // ============================================================
-  //  Reliability Watchdogs (unchanged from v1.6)
+  //  Reliability Watchdogs
   // ============================================================
   _wakeLock: null,
 
@@ -2236,6 +2156,8 @@ const App = {
   setupStallWatchdog() {
     setInterval(() => {
       if (!this._bufferingSince || this.isStopped) return;
+      if (this._stopLoadAbort) return;
+      if (this._isChannel0) return;
       const stuckMs = Date.now() - this._bufferingSince;
       const now = Date.now();
       if (stuckMs > 30000 && now - this._lastRecoveryAt > 60000) {
@@ -2264,11 +2186,11 @@ const App = {
   },
 
   // ============================================================
-  //  Dead-link scanner start / stop helpers (v1.7)
+  //  Dead-link scanner helpers (v1.7)
   // ============================================================
   _maybeStartScanner() {
     if (!Settings.scanner.enabled) { this.scanner.stop(); return; }
-    if (this.channels.length < 2) return;   // nothing to probe
+    if (this.channels.length < 2) return;
     this.scanner.start();
   },
 
@@ -2288,7 +2210,7 @@ const App = {
   },
 
   // ============================================================
-  //  Channel 0 folder fallback (input webkitdirectory)
+  //  Channel 0 folder fallback
   // ============================================================
   setupChannel0FolderFallback() {
     this.el.ch0FolderInput.addEventListener('change', (e) => {
@@ -2353,13 +2275,11 @@ const App = {
       this.showToast('Hotkeys reset to defaults');
     });
 
-    // ---- v1.7: start muted ----
     this.el.startMuted.addEventListener('change', () => {
       Settings.startMuted = this.el.startMuted.checked;
       Settings.save();
     });
 
-    // ---- v1.7: auto-skip seconds ----
     this.el.autoSkipSeconds.addEventListener('change', () => {
       const secs = parseInt(this.el.autoSkipSeconds.value, 10);
       Settings.autoSkipSeconds = (Number.isFinite(secs) && secs >= 0) ? secs : 120;
@@ -2367,7 +2287,6 @@ const App = {
       Settings.save();
     });
 
-    // ---- v1.7: scanner toggles ----
     this.el.scannerEnabled.addEventListener('change', () => {
       Settings.scanner.enabled = this.el.scannerEnabled.checked;
       Settings.save();
@@ -2375,7 +2294,10 @@ const App = {
     });
     this.el.scannerHide.addEventListener('change', () => {
       Settings.scanner.hidePermanently = this.el.scannerHide.checked;
+      const changed = Settings.applyHidePermanentlyToExisting();
       Settings.save();
+      if (changed) this._rebuildChannels();
+      this._updateScannerStatus();
     });
     this.el.scannerRetry.addEventListener('change', () => {
       Settings.scanner.autoRetry = this.el.scannerRetry.checked;
@@ -2396,7 +2318,6 @@ const App = {
       this._restartScanner();
     });
 
-    // ---- v1.7: channel 0 ----
     this.el.ch0Source.addEventListener('change', () => {
       Settings.channel0.source = this.el.ch0Source.value;
       Settings.save();
@@ -2422,7 +2343,6 @@ const App = {
       Settings.save();
     });
 
-    // ---- Custom Channels ----
     this.el.cchAddBtn.addEventListener('click', () => {
       const name   = this.el.cchName.value.trim();
       const url    = this.el.cchUrl.value.trim();
@@ -2617,16 +2537,25 @@ const App = {
 
   _rebuildChannels() {
     const prevCh = this.currentIndex >= 0 ? this.channels[this.currentIndex] : null;
+
     this.channels = this._mergeCustomChannels(this.playlistChannels);
+
     if (prevCh) {
       const newIdx = this.channels.findIndex(c => c.url === prevCh.url);
-      if (newIdx >= 0) this.currentIndex = newIdx;
+      if (newIdx >= 0) {
+        this.currentIndex = newIdx;
+      } else {
+        this.currentIndex = -1;
+        if (!this._isChannel0) {
+          this.stopPlayback();
+        }
+      }
     }
+
     this.renderChannelList();
     this._updateScannerStatus();
   },
 
-  /** v1.7: populate channel 0 settings UI from Settings. */
   _renderChannel0Settings() {
     const c = Settings.channel0;
     this.el.ch0Source.value      = c.source;
@@ -2641,7 +2570,6 @@ const App = {
       ? c.folderName + (localCount ? ` (${localCount} videos)` : '')
       : (localCount ? `(${localCount} videos loaded)` : 'No folder chosen');
 
-    // Status line
     let status = '';
     if (c.source === 'off') status = 'Channel 0 is off.';
     else if (c.source === 'youtube') status = c.ytUrl ? 'YouTube playlist configured.' : 'Paste a playlist URL above.';
@@ -2656,7 +2584,6 @@ const App = {
     this.el.bufferCustomSeconds.value = Settings.customBufferSeconds;
     this.el.bufferCustomGroup.classList.toggle('hidden', Settings.bufferMode !== 'custom');
 
-    // v1.7 settings
     this.el.startMuted.checked       = !!Settings.startMuted;
     this.el.autoSkipSeconds.value    = Settings.autoSkipSeconds;
     this.el.scannerEnabled.checked   = !!Settings.scanner.enabled;
