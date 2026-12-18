@@ -1,10 +1,18 @@
 /**
- * settings.js — IPTV Player v1.7
- * Manages all persistent settings. Saves to / loads from localStorage.
+ * settings.js — v1.7
+ * Manages all persistent settings: M3U URLs, hotkeys, buffer mode,
+ * startup mute, stop-loading button, auto-skip, dead-link scanner, and Channel 0.
+ * Saves to / loads from localStorage.
  */
 
 'use strict';
 
+const APP_VERSION = 'v1.7';
+
+// ============================================================
+// Default hotkey bindings
+// Keys are KeyboardEvent.key values.
+// ============================================================
 const DEFAULT_HOTKEYS = {
   nextChannel:  { key: 'PageDown',   label: 'Next Channel' },
   prevChannel:  { key: 'PageUp',     label: 'Previous Channel' },
@@ -18,46 +26,40 @@ const DEFAULT_HOTKEYS = {
   volumeDown:   { key: '-',          label: 'Volume Down (−10%)' },
 };
 
-const STORAGE_KEY  = 'iptv_player_settings_v4';
-const LEGACY_KEY   = 'iptv_player_settings_v3';
-const LEGACY_KEY2  = 'iptv_player_settings_v2';
+const STORAGE_KEY = 'iptv_player_settings_v4';
+const DEAD_LINKS_KEY = 'iptv_dead_links_v1';
 
 const Settings = {
-  hotkeys:       {},
-  bufferMode:    'auto',
+  /** @type {Object<string,{key:string,label:string}>} */
+  hotkeys:             {},
+  bufferMode:          'auto',
   customBufferSeconds: 30,
-  m3uUrls:       ['', ''],
-  customChannels: [],
+  autoSkipSeconds:     120,
+  startMuted:          true,
+  showStopLoadButton:  true,
+  m3uUrls:             ['', ''],
+  customChannels:      [],
 
-  startMuted:     false,
-  autoSkipSeconds: 120,
-  showStopLoadingBtn: true,
+  // Dead-link scanner settings
+  scannerEnabled:         false,
+  scannerHidePermanently: true,
+  scannerAutoRetry:       false,
+  scannerRetryHours:      24,
 
-  scanner: {
-    enabled:        true,
-    hidePermanently: true,
-    autoRetry:      true,
-    retryHours:     24,
-    deadMap:        {},
-    lastSweep:      0,
-  },
+  // Channel 0 settings
+  ch0Enabled: true,
+  ch0Source:  'youtube', // 'youtube' | 'local'
+  ch0YtUrl:   'https://www.youtube.com/playlist?list=PL2aBZuCeDwlQMf6xMgQAUAY_nbHAgW5jz',
+  ch0Shuffle: false,
+  ch0Loop:    true,
 
-  channel0: {
-    source:  'off',
-    ytUrl:   '',
-    folderName: '',
-    shuffle: false,
-    loop:    true,
-  },
-
+  /** Load from localStorage, falling back to defaults. */
   load() {
-    const raw = localStorage.getItem(STORAGE_KEY)
-             || localStorage.getItem(LEGACY_KEY)
-             || localStorage.getItem(LEGACY_KEY2);
-    if (!raw) { this._applyDefaults(); return; }
+    const raw    = localStorage.getItem(STORAGE_KEY);
+    const oldRaw = !raw ? (localStorage.getItem('iptv_player_settings_v3') || localStorage.getItem('iptv_player_settings_v2')) : null;
+    if (!raw && !oldRaw) { this._applyDefaults(); return; }
     try {
-      const data = JSON.parse(raw);
-
+      const data = JSON.parse(raw || oldRaw);
       this.hotkeys = {};
       for (const [action, def] of Object.entries(DEFAULT_HOTKEYS)) {
         this.hotkeys[action] = {
@@ -65,73 +67,73 @@ const Settings = {
           key:   data.hotkeys?.[action]?.key ?? def.key,
         };
       }
+      this.bufferMode          = data.bufferMode || 'auto';
+      this.customBufferSeconds = Number(data.customBufferSeconds) > 0 ? Number(data.customBufferSeconds) : 30;
+      this.autoSkipSeconds     = Number(data.autoSkipSeconds) >= 10 ? Number(data.autoSkipSeconds) : 120;
+      this.startMuted          = data.startMuted !== undefined ? Boolean(data.startMuted) : true;
+      this.showStopLoadButton  = data.showStopLoadButton !== undefined ? Boolean(data.showStopLoadButton) : true;
+      this.customChannels      = data.customChannels || [];
 
-      this.bufferMode = data.bufferMode || 'auto';
-      this.customBufferSeconds = Number(data.customBufferSeconds) > 0
-        ? Number(data.customBufferSeconds) : 30;
-      this.customChannels = Array.isArray(data.customChannels) ? data.customChannels : [];
+      // Scanner
+      this.scannerEnabled         = Boolean(data.scannerEnabled);
+      this.scannerHidePermanently = data.scannerHidePermanently !== undefined ? Boolean(data.scannerHidePermanently) : true;
+      this.scannerAutoRetry       = Boolean(data.scannerAutoRetry);
+      this.scannerRetryHours      = Number(data.scannerRetryHours) >= 1 ? Number(data.scannerRetryHours) : 24;
+
+      // Channel 0
+      this.ch0Enabled = data.ch0Enabled !== undefined ? Boolean(data.ch0Enabled) : true;
+      this.ch0Source  = data.ch0Source === 'local' ? 'local' : 'youtube';
+      this.ch0YtUrl   = typeof data.ch0YtUrl === 'string'
+        ? data.ch0YtUrl
+        : 'https://www.youtube.com/playlist?list=PL2aBZuCeDwlQMf6xMgQAUAY_nbHAgW5jz';
+      this.ch0Shuffle = Boolean(data.ch0Shuffle);
+      this.ch0Loop    = data.ch0Loop !== undefined ? Boolean(data.ch0Loop) : true;
 
       if (Array.isArray(data.m3uUrls)) {
         this.m3uUrls = [data.m3uUrls[0] || '', data.m3uUrls[1] || ''];
       } else {
         this.m3uUrls = [data.m3uUrl || '', ''];
       }
-
-      this.startMuted       = data.startMuted === true;
-      this.autoSkipSeconds  = Number.isFinite(Number(data.autoSkipSeconds))
-        ? Math.max(0, Number(data.autoSkipSeconds)) : 120;
-      this.showStopLoadingBtn = data.showStopLoadingBtn !== false;
-
-      const s = data.scanner || {};
-      this.scanner = {
-        enabled:        s.enabled !== false,
-        hidePermanently: s.hidePermanently !== false,
-        autoRetry:      s.autoRetry !== false,
-        retryHours:     Math.max(1, Number(s.retryHours) || 24),
-        deadMap:        (s.deadMap && typeof s.deadMap === 'object') ? s.deadMap : {},
-        lastSweep:      Number(s.lastSweep) || 0,
-      };
-
-      const c0 = data.channel0 || {};
-      this.channel0 = {
-        source:     ['off', 'youtube', 'local'].includes(c0.source) ? c0.source : 'off',
-        ytUrl:      c0.ytUrl || '',
-        folderName: c0.folderName || '',
-        shuffle:    c0.shuffle === true,
-        loop:       c0.loop !== false,
-      };
     } catch (e) {
-      console.warn('[Settings] parse failed, defaults used:', e);
       this._applyDefaults();
     }
   },
 
+  /** Persist current settings. */
   save() {
     localStorage.setItem(STORAGE_KEY, JSON.stringify({
-      hotkeys:        this.hotkeys,
-      bufferMode:     this.bufferMode,
-      customBufferSeconds: this.customBufferSeconds,
-      m3uUrls:        this.m3uUrls,
-      customChannels: this.customChannels,
-      startMuted:     this.startMuted,
-      autoSkipSeconds: this.autoSkipSeconds,
-      showStopLoadingBtn: this.showStopLoadingBtn,
-      scanner:        this.scanner,
-      channel0:       this.channel0,
+      hotkeys:                this.hotkeys,
+      bufferMode:             this.bufferMode,
+      customBufferSeconds:    this.customBufferSeconds,
+      autoSkipSeconds:        this.autoSkipSeconds,
+      startMuted:             this.startMuted,
+      showStopLoadButton:     this.showStopLoadButton,
+      m3uUrls:                this.m3uUrls,
+      customChannels:         this.customChannels,
+      scannerEnabled:         this.scannerEnabled,
+      scannerHidePermanently: this.scannerHidePermanently,
+      scannerAutoRetry:       this.scannerAutoRetry,
+      scannerRetryHours:      this.scannerRetryHours,
+      ch0Enabled:             this.ch0Enabled,
+      ch0Source:              this.ch0Source,
+      ch0YtUrl:               this.ch0YtUrl,
+      ch0Shuffle:             this.ch0Shuffle,
+      ch0Loop:                this.ch0Loop,
     }));
   },
 
+  /** True if at least one URL slot is filled. */
   hasAnyUrl() {
     return this.m3uUrls.some(u => u.trim() !== '');
   },
 
+  /** Reset hotkeys to defaults and save. */
   resetHotkeys() {
-    for (const [action, def] of Object.entries(DEFAULT_HOTKEYS)) {
-      this.hotkeys[action] = { key: def.key, label: def.label };
-    }
+    this._applyDefaults();
     this.save();
   },
 
+  /** Given a key string, return the matching action name (or null). */
   getActionForKey(key) {
     for (const [action, binding] of Object.entries(this.hotkeys)) {
       if (binding.key === key) return action;
@@ -139,72 +141,36 @@ const Settings = {
     return null;
   },
 
-  isHiddenDead(url) {
-    const e = this.scanner.deadMap[url];
-    return !!(e && e.hidden);
-  },
-
-  recordDeadFailure(url, threshold = 2) {
-    const e = this.scanner.deadMap[url] || { fails: 0, hidden: false, lastFail: 0, lastCheck: 0 };
-    e.fails += 1;
-    e.lastFail = Date.now();
-    e.lastCheck = Date.now();
-    if (e.fails >= threshold && this.scanner.hidePermanently) e.hidden = true;
-    this.scanner.deadMap[url] = e;
-    return e;
-  },
-
-  recordAlive(url) {
-    const e = this.scanner.deadMap[url];
-    if (e) {
-      e.fails = 0;
-      e.hidden = false;
-      e.lastCheck = Date.now();
-    }
-  },
-
-  resetDeadLinks() {
-    this.scanner.deadMap = {};
-    this.scanner.lastSweep = 0;
-    this.save();
-  },
-
-  applyHidePermanentlyToExisting() {
-    if (!this.scanner.hidePermanently) return false;
-    let changed = false;
-    for (const url of Object.keys(this.scanner.deadMap)) {
-      const e = this.scanner.deadMap[url];
-      if (e && e.fails >= 2 && !e.hidden) { e.hidden = true; changed = true; }
-    }
-    if (changed) this.save();
-    return changed;
-  },
-
   _applyDefaults() {
+    this.hotkeys = {};
     for (const [action, def] of Object.entries(DEFAULT_HOTKEYS)) {
       this.hotkeys[action] = { key: def.key, label: def.label };
     }
-    this.bufferMode = 'auto';
-    this.customBufferSeconds = 30;
-    this.m3uUrls = ['', ''];
-    this.customChannels = [];
-    this.startMuted = false;
-    this.autoSkipSeconds = 120;
-    this.showStopLoadingBtn = true;
-    this.scanner = {
-      enabled: true, hidePermanently: true, autoRetry: true, retryHours: 24,
-      deadMap: {}, lastSweep: 0,
-    };
-    this.channel0 = { source: 'off', ytUrl: '', folderName: '', shuffle: false, loop: true };
   },
 };
 
+/**
+ * Human-readable label for a key value.
+ * @param {string} key
+ * @returns {string}
+ */
 function formatKeyLabel(key) {
   const map = {
-    ' ': 'Space', 'ArrowUp': '↑', 'ArrowDown': '↓', 'ArrowLeft': '←', 'ArrowRight': '→',
-    'Enter': 'Enter', 'Escape': 'Esc', 'Backspace': '⌫', 'Delete': 'Del',
-    'Tab': 'Tab', 'PageUp': 'PgUp', 'PageDown': 'PgDn',
-    'Home': 'Home', 'End': 'End', 'Insert': 'Ins',
+    ' ':          'Space',
+    'ArrowUp':    '↑',
+    'ArrowDown':  '↓',
+    'ArrowLeft':  '←',
+    'ArrowRight': '→',
+    'Enter':      'Enter',
+    'Escape':     'Esc',
+    'Backspace':  '⌫',
+    'Delete':     'Del',
+    'Tab':        'Tab',
+    'PageUp':     'PgUp',
+    'PageDown':   'PgDn',
+    'Home':       'Home',
+    'End':        'End',
+    'Insert':     'Ins',
   };
   if (map[key]) return map[key];
   if (key.length === 1) return key.toUpperCase();
